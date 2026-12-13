@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useTypewriter } from '../../hooks/useTypewriter';
 import { APP_VERSION } from '../../version';
 
@@ -54,10 +54,19 @@ export function BootSequence({ onComplete }: BootSequenceProps) {
     18,
   );
 
+  // The timers below run once. They used to depend on `phase`, so every phase
+  // change cancelled them and started the whole schedule again: the splash
+  // cycled between phases 2 and 3 and never finished by itself, and the app
+  // only went on after a key press or click.
+  const onCompleteRef = useRef(onComplete);
+  useEffect(() => {
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
+
   const skip = useCallback(() => {
     setPhase(5);
-    onComplete();
-  }, [onComplete]);
+    onCompleteRef.current();
+  }, []);
 
   // Cursor blink for phase 1
   useEffect(() => {
@@ -68,7 +77,6 @@ export function BootSequence({ onComplete }: BootSequenceProps) {
 
   // Phase transitions
   useEffect(() => {
-    if (phase >= 5) return;
     const timers: ReturnType<typeof setTimeout>[] = [];
 
     timers.push(setTimeout(() => setPhase(2), TITLE_START));
@@ -90,12 +98,12 @@ export function BootSequence({ onComplete }: BootSequenceProps) {
     timers.push(
       setTimeout(() => {
         setPhase(5);
-        onComplete();
+        onCompleteRef.current();
       }, COMPLETE_TIME),
     );
 
     return () => timers.forEach(clearTimeout);
-  }, [onComplete, phase]);
+  }, []);
 
   // Scramble animation tick (~30fps during boot lines)
   useEffect(() => {
