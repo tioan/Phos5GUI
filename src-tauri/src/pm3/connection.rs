@@ -27,21 +27,33 @@ pub struct Pm3OutputPayload {
     pub is_error: bool,
 }
 
+/// The non-empty, trimmed lines the terminal panel gets for `text`.
+fn terminal_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn emit_to_terminal(app: &AppHandle, text: &str, is_error: bool) {
+    for text in terminal_lines(text) {
+        let _ = app.emit("pm3-output", Pm3OutputPayload { text, is_error });
+    }
+}
+
+/// Emit the output of a command run through `execute_pm3` to the terminal
+/// panel only. `execute_pm3` has already written it to the session log
+/// (`logging::command`, verbatim between "raw output begin/end"), so going
+/// through `emit_output` would log every line a second time as `[out]` and
+/// make one command look like two.
+pub fn emit_command_output(app: &AppHandle, text: &str) {
+    emit_to_terminal(app, text, false);
+}
+
 /// Emit raw PM3 output to the frontend terminal panel AND write to debug log.
 pub fn emit_output(app: &AppHandle, text: &str, is_error: bool) {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let _ = app.emit(
-            "pm3-output",
-            Pm3OutputPayload {
-                text: trimmed.to_string(),
-                is_error,
-            },
-        );
-    }
+    emit_to_terminal(app, text, is_error);
     // Append to the SESSION log rather than writing a file per chunk.
     //
     // The previous implementation created a NEW numbered file for every output
@@ -262,7 +274,7 @@ pub async fn run_t55xx_memory_command(
     emit_output(app, &format!("pm3 --> {}", chained), false);
     match execute_pm3(app, port, &chained, PM3_COMMAND_TIMEOUT, true).await {
         Ok(output) => {
-            emit_output(app, &output, false);
+            emit_command_output(app, &output);
             Ok(output)
         }
         Err(e) => {
@@ -685,7 +697,7 @@ pub async fn run_command(app: &AppHandle, port: &str, cmd: &str) -> Result<Strin
     emit_output(app, &format!("pm3 --> {}", cmd), false);
     match execute_pm3(app, port, cmd, wait, false).await {
         Ok(output) => {
-            emit_output(app, &output, false);
+            emit_command_output(app, &output);
             Ok(output)
         }
         Err(e) => {
@@ -749,7 +761,7 @@ pub async fn run_command_quick(app: &AppHandle, port: &str, cmd: &str) -> Result
     emit_output(app, &format!("pm3 --> {} (quick)", cmd), false);
     match execute_pm3(app, port, cmd, DETECT_COMMAND_TIMEOUT, false).await {
         Ok(output) => {
-            emit_output(app, &output, false);
+            emit_command_output(app, &output);
             Ok(output)
         }
         Err(e) => {
@@ -792,7 +804,7 @@ pub async fn run_search_command(
     // `hf search` are full-spectrum sweeps that legitimately take ~11s.
     match execute_pm3(app, port, cmd, SEARCH_COMMAND_TIMEOUT, true).await {
         Ok(output) => {
-            emit_output(app, &output, false);
+            emit_command_output(app, &output);
             Ok(output)
         }
         Err(e) => {
@@ -2134,8 +2146,17 @@ mod tests {
     use super::{
         friendly_exit_code, interpret_pm3_result, is_banner_only, is_card_dependent,
         is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
-        validate_interactive_command,
+        terminal_lines, validate_interactive_command,
     };
+
+    #[test]
+    fn terminal_lines_trims_and_drops_empty_lines() {
+        assert_eq!(
+            terminal_lines("  [=] UID: 01 02  \n\n\t\n[+] done\r\n"),
+            ["[=] UID: 01 02", "[+] done"]
+        );
+        assert!(terminal_lines("").is_empty());
+    }
 
     #[test]
     fn interactive_command_rejects_embedded_newlines() {
