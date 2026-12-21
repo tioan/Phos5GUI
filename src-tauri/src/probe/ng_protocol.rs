@@ -789,7 +789,7 @@ mod tests {
         assert_eq!(result.expect("query"), vec![7, 8]);
         assert_eq!(
             seen.trim(),
-            "-p ble:Proxmark5 -f -l phos5gui-ng.lua -- 389 - 6000"
+            "--incognito -p ble:Proxmark5 -f -l phos5gui-ng.lua -- 389 - 6000"
         );
         assert!(script.contains("core.SendCommandNG"));
     }

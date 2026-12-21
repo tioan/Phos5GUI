@@ -44,12 +44,23 @@ const DETECT_HINTS = [
     : []),
 ];
 
+// macOS/Linux: the backend puts its own "Wi-Fi: ..." / "BLE: ..." hints into
+// the message when a wireless port was tried; USB advice would only mislead
+// there. `__WIRELESS__` is false in a Windows build (vite.config.ts).
+const WIRELESS_HINT_RE = /(^|\s)(Wi-Fi|BLE):/;
+
 export function ErrorStep({ message, recoverable, recoveryAction, errorSource, onRetry, onRetryWrite, onBack, onReset }: ErrorStepProps) {
   const sfx = useSfx();
 
   const displayMessage = message || 'An unexpected error occurred.';
   const retryLabel = getRetryLabel(recoveryAction, errorSource);
-  const showDetectHints = errorSource === 'detect' && !message?.includes('firmware');
+  // The Windows branch is the expression as it was before wireless support, so
+  // a Windows build compiles exactly that.
+  const showDetectHints = __WIRELESS__
+    ? errorSource === 'detect' &&
+      !message?.includes('firmware') &&
+      !WIRELESS_HINT_RE.test(message ?? '')
+    : errorSource === 'detect' && !message?.includes('firmware');
   // A write/blank failure gets a dedicated retry that re-attempts the write with
   // the source card intact. Every other recoverable failure keeps the generic
   // retry path.

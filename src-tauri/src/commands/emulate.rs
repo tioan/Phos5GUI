@@ -175,7 +175,16 @@ pub async fn start_emulation(
         }
     };
 
+    #[cfg(not(unix))]
     let args = ["-p", port.as_str(), "-c", cmd.as_str()];
+    // The client gets the address of a `tcp:` host name, made current before
+    // the spawn (`connection::prepare_port`).
+    #[cfg(unix)]
+    connection::prepare_port(&port).await;
+    #[cfg(unix)]
+    let client_port = crate::probe::transport::client_port(&port);
+    #[cfg(unix)]
+    let args = ["-p", client_port.as_str(), "-c", cmd.as_str()];
     let child = app
         .shell()
         .command("proxmark3")

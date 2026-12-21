@@ -329,14 +329,71 @@ fn needs_incognito(cmd: &str) -> bool {
 /// order, and with `-f --incognito` a log file is still created (checked on
 /// hardware). Every one-shot spawn on macOS/Linux builds its arguments here,
 /// so no path can forget it.
+///
+/// A `tcp:` host name that was resolved before goes in as its address
+/// (`transport::client_port`), so the client does not look it up again.
 #[cfg(unix)]
-pub(crate) fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
+pub(crate) fn one_shot_args(port: &str, cmd: &str) -> Vec<String> {
     let mut args = Vec::with_capacity(6);
     if needs_incognito(cmd) {
-        args.push("--incognito");
+        args.push("--incognito".to_string());
     }
-    args.extend(["-p", port, "-f", "-c", cmd]);
+    args.extend([
+        "-p".to_string(),
+        transport::client_port(port),
+        "-f".to_string(),
+        "-c".to_string(),
+        cmd.to_string(),
+    ]);
     args
+}
+
+/// macOS/Linux: get the address of a `tcp:` host name ready before a client
+/// is spawned for it: resolve the name once per app start, and if the cached
+/// address no longer accepts connections (a new DHCP lease), look it up again
+/// (`transport::prepare_resolution`). A no-op for every other port. The
+/// lookup blocks for seconds on an mDNS name, so it runs on the blocking pool
+/// and is bounded; if it fails the client gets the name and resolves it
+/// itself.
+///
+/// This runs BEFORE the one client run of a command, never after it: a
+/// command that failed is not run again, since it may have reached the
+/// device (a write or a wipe must not happen twice). A rerun of read-only
+/// commands after a changed address would be a check of `cmd` against an
+/// allowlist plus `address_changed_after_failure` at the end of `execute_pm3`.
+#[cfg(unix)]
+pub(crate) async fn prepare_port(port: &str) {
+    if !transport::needs_name_resolution(port) {
+        return;
+    }
+    let owned = port.to_string();
+    let check = tokio::task::spawn_blocking(move || {
+        transport::prepare_resolution(&owned, transport::REACHABILITY_TIMEOUT)
+    });
+    let _ = timeout(
+        transport::RESOLVE_TIMEOUT * 2 + transport::REACHABILITY_TIMEOUT,
+        check,
+    )
+    .await;
+}
+
+/// macOS/Linux: after a client failed to come up for a session: has the
+/// device moved to another address? True if its cached address no longer
+/// accepts connections and the name now resolves to something else. Used only
+/// where no command has been sent yet (`ManagedPm5Session::start`).
+#[cfg(unix)]
+async fn address_changed_after_failure(port: &str) -> bool {
+    if !transport::needs_name_resolution(port) {
+        return false;
+    }
+    let owned = port.to_string();
+    let check = tokio::task::spawn_blocking(move || {
+        transport::refresh_if_unreachable(&owned, transport::REACHABILITY_TIMEOUT)
+    });
+    matches!(
+        timeout(transport::RESOLVE_TIMEOUT * 2, check).await,
+        Ok(Ok(true))
+    )
 }
 
 async fn execute_pm3(
@@ -375,6 +432,10 @@ async fn execute_pm3(
     // Network links (tcp:) are slower than USB: stretch the caller's timeout.
     #[cfg(unix)]
     let wait = transport::scale_timeout(port, wait);
+    // A `tcp:` host name gets a current address before the client starts.
+    // The command itself runs once: it is never repeated after a failure.
+    #[cfg(unix)]
+    prepare_port(port).await;
     // Start the clock BEFORE the binary lookup so the logged duration includes
     // spawn overhead. Without this a "slow" command and a "hung" command look
     // identical in the log.
@@ -1186,6 +1247,11 @@ pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError
         })?;
         cmd.current_dir(dir);
     }
+    // The client gets the address of a resolved `tcp:` host name.
+    #[cfg(unix)]
+    let client_port = transport::client_port(port);
+    #[cfg(unix)]
+    let port = client_port.as_str();
     cmd.arg(port)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1314,6 +1380,18 @@ impl crate::probe::client_ng::SessionSender for SessionRelay {
             AppError::Timeout("The PM5 session did not answer the NG query in time".into())
         })?
     }
+
+    fn try_send(&self, line: &str) -> Result<Option<String>, AppError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = self.session.clone();
+        let line = line.to_string();
+        self.runtime.spawn(async move {
+            let _ = tx.send(try_send_to_session(&session, &line).await);
+        });
+        rx.recv_timeout(SESSION_RELAY_TIMEOUT).map_err(|_| {
+            AppError::Timeout("The PM5 session did not answer the blink in time".into())
+        })?
+    }
 }
 
 /// Give the BLE link back: no session holds it any more, so one-shot clients
@@ -1333,6 +1411,27 @@ async fn send_to_session(
     cmd: &str,
 ) -> Result<String, AppError> {
     let mut guard = session.lock().await;
+    run_in_session(&mut guard, cmd).await
+}
+
+/// `send_to_session` without waiting: `Ok(None)` if the session is busy with
+/// another command.
+#[cfg(unix)]
+async fn try_send_to_session(
+    session: &tokio::sync::Mutex<Option<Pm5Session>>,
+    cmd: &str,
+) -> Result<Option<String>, AppError> {
+    let Ok(mut guard) = session.try_lock() else {
+        return Ok(None);
+    };
+    run_in_session(&mut guard, cmd).await.map(Some)
+}
+
+#[cfg(unix)]
+async fn run_in_session(
+    guard: &mut tokio::sync::MutexGuard<'_, Option<Pm5Session>>,
+    cmd: &str,
+) -> Result<String, AppError> {
     let active = guard
         .as_mut()
         .ok_or_else(|| AppError::CommandFailed("No active PM5 session. Start one first.".into()))?;
@@ -1342,6 +1441,26 @@ async fn send_to_session(
         release_ble_link();
     }
     result
+}
+
+/// macOS/Linux: start the session's client for `port`. If it does not come
+/// up and the `tcp:` device has moved to another address since (DHCP), spawn
+/// it once more with the new one. This retry repeats no command: a session
+/// client is sent nothing before its prompt appears, and the user's first
+/// command goes in only after `start` has returned.
+#[cfg(unix)]
+async fn start_session_once_more_after_a_move(port: &str) -> Result<Pm5Session, AppError> {
+    prepare_port(port).await;
+    match start_persistent_session(port).await {
+        Ok(session) => Ok(session),
+        Err(e) => {
+            if address_changed_after_failure(port).await {
+                start_persistent_session(port).await
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 impl ManagedPm5Session {
@@ -1388,7 +1507,10 @@ impl ManagedPm5Session {
             release_ble_link();
         }
         let _port_guard = acquire_port_lock(port, PM3_COMMAND_TIMEOUT).await?;
+        #[cfg(not(unix))]
         let session = start_persistent_session(port).await?;
+        #[cfg(unix)]
+        let session = start_session_once_more_after_a_move(port).await?;
         let mut guard = self.session.lock().await;
         if let Some(old) = guard.take() {
             old.stop().await;
@@ -1483,6 +1605,9 @@ where
     // Network links (tcp:) are slower than USB: stretch the caller's timeout.
     #[cfg(unix)]
     let timeout_secs = transport::scale_timeout(port, Duration::from_secs(timeout_secs)).as_secs();
+    // A current address before the one client run, as in `execute_pm3`.
+    #[cfg(unix)]
+    prepare_port(port).await;
     emit_output(app, &format!("pm3 --> {}", cmd), false);
 
     // Serialise this port with direct serial queries and one-shot command
@@ -1526,7 +1651,12 @@ fn spawn_pm3(
     port: &str,
     cmd: &str,
 ) -> Result<(tauri::async_runtime::Receiver<CommandEvent>, CommandChild), AppError> {
+    #[cfg(not(unix))]
     let args = ["-p", port, "-f", "-c", cmd];
+    #[cfg(unix)]
+    let client_port = transport::client_port(port);
+    #[cfg(unix)]
+    let args = ["-p", client_port.as_str(), "-f", "-c", cmd];
 
     // Try direct binary spawn first (Tauri's externalBin places binary in same dir as executable)
     // This uses std::process::Command with CREATE_NO_WINDOW to suppress console popups
@@ -1718,6 +1848,18 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String), 
             emit_output(app, &format!("[-] {} -- not reachable", port), false);
             continue;
         }
+        #[cfg(unix)]
+        if transport::is_ble_port(port) {
+            emit_output(
+                app,
+                &format!(
+                    "[=] {} -- waiting up to {} s. If macOS asks for the BWM's passkey, enter it: the connection continues.",
+                    port,
+                    BLE_DETECT_TIMEOUT.as_secs()
+                ),
+                false,
+            );
+        }
 
         match probe_port(app, port).await {
             Ok(output) => {
@@ -1773,11 +1915,21 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String), 
     }
 
     emit_output(app, "[!!] No Proxmark3 found.", true);
+    #[cfg(not(unix))]
     emit_output(
         app,
         "[=] Try a different USB cable (some are charge-only)",
         false,
     );
+    // The USB hint only where a USB port was tried; wireless ports get their own.
+    #[cfg(unix)]
+    if candidates.iter().any(|p| !transport::is_wireless_port(p)) {
+        emit_output(
+            app,
+            "[=] Try a different USB cable (some are charge-only)",
+            false,
+        );
+    }
     // Device Manager and the CH340 driver only exist on Windows.
     if cfg!(windows) {
         emit_output(app, "[=] Check Device Manager for a COM port", false);
@@ -1786,6 +1938,10 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String), 
             "[=] PM3 Easy: may need CH340 driver (wch-ic.com)",
             false,
         );
+    }
+    #[cfg(unix)]
+    for hint in transport::wireless_hints(&candidates) {
+        emit_output(app, &format!("[=] {hint}"), false);
     }
     Err(AppError::DeviceNotFound)
 }
@@ -1806,10 +1962,23 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
     let mut first_spawn_error: Option<AppError> = None;
 
     for scope_name in &scope_names {
+        #[cfg(not(unix))]
         let output_future = app
             .shell()
             .command(scope_name)
             .args(["-p", port, "-f", "-c", "hw version"])
+            .output();
+        #[cfg(unix)]
+        let output_future = app
+            .shell()
+            .command(scope_name)
+            .args([
+                "-p",
+                transport::client_port(port).as_str(),
+                "-f",
+                "-c",
+                "hw version",
+            ])
             .output();
 
         #[cfg(not(unix))]
@@ -2026,10 +2195,23 @@ async fn probe_device_uncached(
     let mut first_spawn_error: Option<AppError> = None;
 
     for scope_name in &scope_names {
+        #[cfg(not(unix))]
         let output_future = app
             .shell()
             .command(scope_name)
             .args(["-p", port, "-f", "-c", "hw version"])
+            .output();
+        #[cfg(unix)]
+        let output_future = app
+            .shell()
+            .command(scope_name)
+            .args([
+                "-p",
+                transport::client_port(port).as_str(),
+                "-f",
+                "-c",
+                "hw version",
+            ])
             .output();
 
         #[cfg(not(unix))]
@@ -2309,11 +2491,35 @@ fn only_probeable_ports(scored: Vec<(u32, String)>) -> Vec<(u32, String)> {
         .collect()
 }
 
+/// Probe timeout of a `ble:` candidate. The first connect after BLE pairing was
+/// turned on makes the system ask for the BWM's passkey, and the client waits
+/// for it: with the tripled `DETECT_TIMEOUT` (9 s) detection gave up while the
+/// user was still typing it. Only a `ble:` port that is actually configured is
+/// affected, and it is tried last, after USB and `tcp:`, so everything else
+/// keeps its short timeout.
+#[cfg(unix)]
+const BLE_DETECT_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// Probe timeout for `port` during device detection: `DETECT_TIMEOUT`,
-/// stretched for network links.
+/// stretched for network links, `BLE_DETECT_TIMEOUT` for `ble:`.
 #[cfg(unix)]
 fn detect_timeout_for(port: &str) -> Duration {
-    transport::scale_timeout(port, DETECT_TIMEOUT)
+    if transport::is_ble_port(port) {
+        BLE_DETECT_TIMEOUT
+    } else {
+        transport::scale_timeout(port, DETECT_TIMEOUT)
+    }
+}
+
+/// macOS/Linux: the "no device" message for the wizard when a wireless port
+/// was in play (`--port` or `tcp-ports`), built from that port's own hints.
+/// None when only USB was tried.
+#[cfg(unix)]
+pub(crate) fn wireless_not_found_message() -> Option<String> {
+    let mut ports = cli_ports();
+    ports.extend(transport::configured_tcp_ports());
+    let hints = transport::wireless_hints(&ports);
+    (!hints.is_empty()).then(|| format!("No Proxmark3 responded. {}", hints.join(" ")))
 }
 
 /// Fast reachability gate for `tcp:` candidates (USB ports always pass).
@@ -2750,6 +2956,62 @@ mod tests {
         session.set_active_port(Some("tcp:PM5.local:18888"));
         assert!(session.is_active_on("tcp:pm5.LOCAL:18888"));
         assert!(!session.is_active_on("/dev/ttyACM0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_ble_port_gets_the_long_detect_timeout() {
+        assert_eq!(
+            super::detect_timeout_for("ble:Proxmark5"),
+            super::BLE_DETECT_TIMEOUT
+        );
+        assert!(super::BLE_DETECT_TIMEOUT >= std::time::Duration::from_secs(30));
+        // USB and tcp: keep their short probe timeouts.
+        assert_eq!(
+            super::detect_timeout_for("/dev/cu.usbmodem1101"),
+            super::DETECT_TIMEOUT
+        );
+        assert!(super::detect_timeout_for("tcp:Proxmark5.local:18888") < super::BLE_DETECT_TIMEOUT);
+    }
+
+    /// A stand-in `proxmark3` that counts its runs in `count` and then fails
+    /// like a client that lost its link.
+    #[cfg(unix)]
+    fn failing_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let count = dir.join("runs");
+        let script = dir.join("proxmark3");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho '[!!] lost the connection' >&2\nexit 1\n",
+                count.display()
+            ),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (script, count)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_command_is_not_run_again() {
+        // A wipe that fails over a stale `tcp:` address: the client ran once,
+        // the error comes back, and nothing spawns the client a second time.
+        let dir = std::env::temp_dir().join(format!("phos5gui-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (client, count) = failing_client(&dir);
+        let result = super::run_binary_direct(
+            client,
+            "tcp:127.0.0.1:9",
+            "lf t55xx wipe",
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        assert!(result.is_err());
+        let runs = std::fs::read_to_string(&count).expect("count file");
+        assert_eq!(runs.lines().count(), 1, "client runs: {runs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

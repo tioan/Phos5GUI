@@ -20,7 +20,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regex::Regex;
 
@@ -262,6 +262,30 @@ pub fn parse_wireless_port_list(list: &str) -> Vec<String> {
     out
 }
 
+/// Troubleshooting hints for the `tcp:` and `ble:` ports among `ports`, one
+/// line each. Empty if there are none. USB hints (cable, driver) say nothing
+/// about a wireless link, so these stand in for them there.
+pub fn wireless_hints(ports: &[String]) -> Vec<String> {
+    let mut hints = Vec::new();
+    if ports.iter().any(|p| is_network_port(p)) {
+        hints.push(
+            "Wi-Fi: the BWM must be switched on and in the same network as this computer; check the address in tcp-ports."
+                .to_string(),
+        );
+    }
+    if ports.iter().any(|p| is_ble_port(p)) {
+        hints.push(
+            "BLE: the BWM must be switched on and in range. If macOS asks for its passkey, enter it, then retry."
+                .to_string(),
+        );
+        hints.push(
+            "BLE: the BWM takes one BLE client at a time; close other apps or sessions using it."
+                .to_string(),
+        );
+    }
+    hints
+}
+
 /// Path of the `tcp-ports` file: `$XDG_CONFIG_HOME/phos5gui/tcp-ports`, else
 /// `$HOME/.config/phos5gui/tcp-ports`. macOS uses the same `~/.config` layout
 /// (not `~/Library/Application Support`), so one documented path works on
@@ -367,54 +391,198 @@ pub fn is_reachable(port: &str, timeout: Duration) -> bool {
     ok
 }
 
-/// How long a resolved address is reused. The panels poll every few seconds
-/// and each poll opens a new connection; on macOS a lookup of an mDNS name
-/// took 4-5 s, longer than the poll interval, so without the cache the BWM
-/// panel discarded every answer as stale and never showed one.
-const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
-
-/// Resolved addresses and when they were looked up, per (host, port).
-type ResolveEntries = HashMap<(String, u16), (Vec<SocketAddr>, Instant)>;
-
-static RESOLVE_CACHE: LazyLock<Mutex<ResolveEntries>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn cache_key(host: &str, port: u16) -> (String, u16) {
-    (host.to_ascii_lowercase(), port)
+/// Resolved addresses of `tcp:` host names, kept until the GUI exits.
+///
+/// A name is looked up once per app start: on macOS an mDNS name such as
+/// `Proxmark5.local` took 4-5 s to resolve, and every spawned `proxmark3`
+/// client, every NG connection and every poll looked it up again, which made
+/// all of them slow over Wi-Fi (a command took ~7 s, polls took longer than
+/// their interval). An entry is dropped only when a connection to it fails, see
+/// `refresh_if_unreachable`, `open_stream` and `is_reachable`: the device may
+/// have a new address after a DHCP change.
+#[derive(Default)]
+struct ResolveCache {
+    entries: HashMap<(String, u16), Vec<SocketAddr>>,
 }
 
-/// Resolve `host:port`, reusing a recent answer. IPv4 literals skip the cache.
-fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        return Ok(vec![SocketAddr::from((ip, port))]);
+type ResolveResult = std::io::Result<Vec<SocketAddr>>;
+
+impl ResolveCache {
+    fn get(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        self.entries.get(&cache_key(host, port)).cloned()
     }
-    let key = cache_key(host, port);
-    if let Ok(cache) = RESOLVE_CACHE.lock() {
-        if let Some((addrs, at)) = cache.get(&key) {
-            if at.elapsed() < RESOLVE_CACHE_TTL {
-                return Ok(addrs.clone());
+
+    /// The cached addresses, or the result of `resolver` (cached on success).
+    fn resolve_with(
+        &mut self,
+        host: &str,
+        port: u16,
+        resolver: impl FnOnce(&str, u16) -> ResolveResult,
+    ) -> ResolveResult {
+        if let Some(addrs) = self.get(host, port) {
+            return Ok(addrs);
+        }
+        let addrs = nonempty(resolver(host, port)?)?;
+        self.entries.insert(cache_key(host, port), addrs.clone());
+        Ok(addrs)
+    }
+
+    fn forget(&mut self, host: &str, port: u16) {
+        self.entries.remove(&cache_key(host, port));
+    }
+
+    /// Look the name up again. Returns whether the answer differs from the
+    /// cached one (the same addresses in another order do not count). If the
+    /// lookup fails nothing is cached and the answer counts as unchanged.
+    fn refresh_with(
+        &mut self,
+        host: &str,
+        port: u16,
+        resolver: impl FnOnce(&str, u16) -> ResolveResult,
+    ) -> bool {
+        let old = self.entries.remove(&cache_key(host, port));
+        match resolver(host, port).and_then(nonempty) {
+            Ok(new) => {
+                let changed = old.as_ref().is_none_or(|old| !same_addresses(old, &new));
+                self.entries.insert(cache_key(host, port), new);
+                changed
             }
+            Err(_) => false,
         }
     }
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+}
+
+fn nonempty(addrs: Vec<SocketAddr>) -> ResolveResult {
     if addrs.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "no address found",
         ));
     }
-    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
-        cache.insert(key, (addrs.clone(), Instant::now()));
-    }
     Ok(addrs)
+}
+
+fn same_addresses(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
+    let sorted = |list: &[SocketAddr]| {
+        let mut v = list.to_vec();
+        v.sort();
+        v
+    };
+    sorted(a) == sorted(b)
+}
+
+fn system_resolver(host: &str, port: u16) -> ResolveResult {
+    Ok((host, port).to_socket_addrs()?.collect())
+}
+
+static RESOLVE_CACHE: LazyLock<Mutex<ResolveCache>> =
+    LazyLock::new(|| Mutex::new(ResolveCache::default()));
+
+fn cache() -> std::sync::MutexGuard<'static, ResolveCache> {
+    RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cache_key(host: &str, port: u16) -> (String, u16) {
+    (host.to_ascii_lowercase(), port)
+}
+
+/// Resolve `host:port`, reusing the answer of an earlier lookup. IPv4 literals
+/// skip the cache. Blocking, and holds the cache while it looks a name up, so
+/// callers racing for the same name cause one lookup, not several.
+fn resolve(host: &str, port: u16) -> ResolveResult {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Ok(vec![SocketAddr::from((ip, port))]);
+    }
+    cache().resolve_with(host, port, system_resolver)
 }
 
 /// Drop a cached answer after a failed connection: the device may have a new
 /// address (DHCP), so the next attempt looks the name up again.
 fn forget_resolution(host: &str, port: u16) {
-    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
-        cache.remove(&cache_key(host, port));
+    cache().forget(host, port);
+}
+
+/// The first IPv4 address in `addrs`. The client's `tcp:` parser takes no IPv6
+/// literal, so an IPv6-only answer gives nothing.
+fn first_ipv4(addrs: &[SocketAddr]) -> Option<std::net::Ipv4Addr> {
+    addrs.iter().find_map(|a| match a {
+        SocketAddr::V4(v4) => Some(*v4.ip()),
+        SocketAddr::V6(_) => None,
+    })
+}
+
+/// The port string to hand to a spawned `proxmark3` client: `tcp:<ipv4>:<port>`
+/// for a `tcp:` host name that has been resolved before, so the client does not
+/// look the name up again for every command. Everything else (USB, `ble:`, an
+/// address, a name not resolved yet or without an IPv4 address) comes back
+/// unchanged. Never blocks: only the cache is read, `warm_resolution` fills it.
+///
+/// The GUI, its logs and its locks keep the configured name; only the argument
+/// of the client process changes.
+pub fn client_port(port: &str) -> String {
+    let Some((host, number)) = parse_tcp_port(port) else {
+        return port.to_string();
+    };
+    if !needs_name_resolution(port) {
+        return port.to_string();
     }
+    cache()
+        .get(&host, number)
+        .and_then(|addrs| first_ipv4(&addrs))
+        .map(|ip| format!("{TCP_PREFIX}{ip}:{number}"))
+        .unwrap_or_else(|| port.to_string())
+}
+
+/// Resolve the host name of a `tcp:` port now, if it has one that is not
+/// cached yet, so `client_port` can use the answer. Blocking (an mDNS lookup
+/// takes seconds): async callers run it through `spawn_blocking`. A failed
+/// lookup is not an error here; the client then resolves the name itself.
+pub fn warm_resolution(port: &str) {
+    if let Some((host, number)) = parse_tcp_port(port) {
+        if needs_name_resolution(port) {
+            let _ = resolve(&host, number);
+        }
+    }
+}
+
+/// If the resolved address of `port` no longer accepts connections, look the
+/// name up again. Returns true if the address changed. Opening a TCP
+/// connection and closing it sends no NG frame, so this never reaches the
+/// device's command handler. Callers run it before a client is spawned
+/// (`prepare_resolution`) or after a client failed to connect, never to
+/// repeat a command. Blocking, see `warm_resolution`.
+pub fn refresh_if_unreachable(port: &str, timeout: Duration) -> bool {
+    let Some((host, number)) = parse_tcp_port(port) else {
+        return false;
+    };
+    if !needs_name_resolution(port) {
+        return false;
+    }
+    let Some(cached) = cache().get(&host, number) else {
+        return false;
+    };
+    if cached
+        .iter()
+        .any(|addr| TcpStream::connect_timeout(addr, timeout).is_ok())
+    {
+        return false;
+    }
+    cache().refresh_with(&host, number, system_resolver)
+}
+
+/// Before a client is spawned for `port`: resolve its host name if that has
+/// not happened yet, and if the cached address no longer accepts connections
+/// (a new DHCP lease), look it up again, so the one client run gets a current
+/// address. A no-op for everything but `tcp:` host names. Blocking.
+///
+/// This is the only point where a stale address is handled for client runs:
+/// a command that failed is never run again (it may have reached the device).
+pub fn prepare_resolution(port: &str, timeout: Duration) {
+    if !needs_name_resolution(port) {
+        return;
+    }
+    warm_resolution(port);
+    let _ = refresh_if_unreachable(port, timeout);
 }
 
 /// Whether a persistent client session currently holds the BLE link.
@@ -467,14 +635,30 @@ pub fn open_stream(
             let fail = |e: &dyn std::fmt::Display| {
                 AppError::CommandFailed(format!("Failed to connect to {host}:{number}: {e}"))
             };
+            let connect = |addr: SocketAddr| TcpStream::connect_timeout(&addr, timeout);
             let addr = *resolve(&host, number)
                 .map_err(|e| fail(&e))?
                 .first()
                 .ok_or_else(|| fail(&"no address found"))?;
-            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
-                forget_resolution(&host, number);
-                fail(&e)
-            })?;
+            let stream = match connect(addr) {
+                Ok(stream) => stream,
+                Err(first) => {
+                    // The cached address may be stale (DHCP change): look the
+                    // name up again and, if the answer differs, try once more.
+                    forget_resolution(&host, number);
+                    let fresh = resolve(&host, number)
+                        .ok()
+                        .and_then(|addrs| addrs.first().copied())
+                        .filter(|fresh| *fresh != addr);
+                    match fresh {
+                        Some(fresh) => connect(fresh).map_err(|e| {
+                            forget_resolution(&host, number);
+                            fail(&e)
+                        })?,
+                        None => return Err(fail(&first)),
+                    }
+                }
+            };
             stream
                 .set_read_timeout(Some(timeout))
                 .map_err(|e| fail(&e))?;
@@ -508,6 +692,38 @@ pub fn open_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_check_before_a_spawn_sends_the_device_nothing() {
+        // A cached, reachable address for a host name: the check connects
+        // and closes, the device gets no byte, and the address stays.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let host = "prepare-check.invalid";
+        let port = format!("tcp:{host}:{}", addr.port());
+        cache()
+            .entries
+            .insert(cache_key(host, addr.port()), vec![addr]);
+        let device = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut received = Vec::new();
+            conn.read_to_end(&mut received).expect("read until closed");
+            received
+        });
+        prepare_resolution(&port, Duration::from_millis(500));
+        assert!(device.join().expect("device thread").is_empty());
+        assert_eq!(cache().get(host, addr.port()), Some(vec![addr]));
+        assert_eq!(client_port(&port), format!("tcp:127.0.0.1:{}", addr.port()));
+    }
+
+    #[test]
+    fn the_check_before_a_spawn_leaves_other_ports_alone() {
+        // No lookup and no connect for USB, BLE and IP addresses.
+        for port in ["/dev/ttyACM0", "ble:Proxmark5", "tcp:127.0.0.1:9"] {
+            prepare_resolution(port, Duration::from_millis(1));
+            assert_eq!(client_port(port), port);
+        }
+    }
     use std::net::TcpListener;
 
     #[test]
@@ -818,6 +1034,24 @@ mod tests {
     }
 
     #[test]
+    fn wireless_hints_name_only_the_transports_in_use() {
+        assert!(wireless_hints(&["/dev/ttyACM0".to_string()]).is_empty());
+        let tcp = wireless_hints(&["tcp:pm5.local:18888".to_string()]);
+        assert!(tcp.iter().all(|h| h.starts_with("Wi-Fi")) && !tcp.is_empty());
+        let ble = wireless_hints(&["ble:Proxmark5".to_string()]);
+        assert!(ble.iter().all(|h| h.starts_with("BLE")) && !ble.is_empty());
+        let both = wireless_hints(&[
+            "tcp:pm5.local:18888".to_string(),
+            "ble:Proxmark5".to_string(),
+        ]);
+        assert_eq!(both.len(), tcp.len() + ble.len());
+        // None of them is a Windows-only step.
+        assert!(both
+            .iter()
+            .all(|h| !h.contains("Device Manager") && !h.contains("CH340")));
+    }
+
+    #[test]
     fn tcp_ports_file_allows_comments_and_merges_with_env() {
         let file = "# my BWM\ntcp:192.168.1.77:18888  # kitchen\n\ntcp:pm5-lab.local:9000\nbogus\n";
         assert_eq!(
@@ -835,22 +1069,138 @@ mod tests {
     #[test]
     fn resolution_is_cached_and_forgotten() {
         let first = resolve("localhost", 18888).expect("resolve localhost");
-        assert!(RESOLVE_CACHE
-            .lock()
-            .unwrap()
-            .contains_key(&cache_key("LOCALHOST", 18888)));
+        assert!(cache().get("LOCALHOST", 18888).is_some());
         assert_eq!(resolve("LocalHost", 18888).unwrap(), first);
         forget_resolution("localhost", 18888);
-        assert!(!RESOLVE_CACHE
-            .lock()
-            .unwrap()
-            .contains_key(&cache_key("localhost", 18888)));
+        assert!(cache().get("localhost", 18888).is_none());
         // IPv4 literals are never cached.
         resolve("127.0.0.1", 18888).unwrap();
-        assert!(!RESOLVE_CACHE
-            .lock()
-            .unwrap()
-            .contains_key(&cache_key("127.0.0.1", 18888)));
+        assert!(cache().get("127.0.0.1", 18888).is_none());
+    }
+
+    fn addr(ip: &str, port: u16) -> SocketAddr {
+        format!("{ip}:{port}").parse().unwrap()
+    }
+
+    #[test]
+    fn a_name_is_looked_up_once_and_the_answer_kept() {
+        let mut cache = ResolveCache::default();
+        let mut lookups = 0;
+        for _ in 0..5 {
+            let got = cache
+                .resolve_with("Proxmark5.local", 18888, |_, p| {
+                    lookups += 1;
+                    Ok(vec![addr("192.168.1.77", p)])
+                })
+                .unwrap();
+            assert_eq!(got, [addr("192.168.1.77", 18888)]);
+        }
+        assert_eq!(lookups, 1);
+        // The name is case-insensitive, like the per-port lock.
+        cache
+            .resolve_with("PROXMARK5.LOCAL", 18888, |_, _| panic!("looked up again"))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_or_empty_lookup_is_not_cached() {
+        let mut cache = ResolveCache::default();
+        assert!(cache
+            .resolve_with("pm5.local", 1, |_, _| Err(
+                std::io::ErrorKind::TimedOut.into()
+            ))
+            .is_err());
+        assert!(cache
+            .resolve_with("pm5.local", 1, |_, _| Ok(vec![]))
+            .is_err());
+        assert!(cache.get("pm5.local", 1).is_none());
+    }
+
+    #[test]
+    fn refresh_reports_a_changed_address_and_keeps_the_new_one() {
+        let mut cache = ResolveCache::default();
+        cache
+            .resolve_with("pm5.local", 18888, |_, p| Ok(vec![addr("10.0.0.5", p)]))
+            .unwrap();
+        // Same address again (also in another order): not a change.
+        assert!(!cache.refresh_with("pm5.local", 18888, |_, p| Ok(vec![addr("10.0.0.5", p)])));
+        // DHCP handed out another one.
+        assert!(cache.refresh_with("pm5.local", 18888, |_, p| Ok(vec![addr("10.0.0.9", p)])));
+        assert_eq!(
+            cache.get("pm5.local", 18888),
+            Some(vec![addr("10.0.0.9", 18888)])
+        );
+        // A failing lookup changes nothing it could retry with.
+        assert!(!cache.refresh_with("pm5.local", 18888, |_, _| Err(
+            std::io::ErrorKind::TimedOut.into()
+        )));
+    }
+
+    #[test]
+    fn the_client_gets_the_resolved_ipv4_address_and_the_ui_keeps_the_name() {
+        let name = "tcp:pinned-test.local:18888";
+        // Not resolved yet: the name goes through unchanged.
+        assert_eq!(client_port(name), name);
+        cache()
+            .resolve_with("pinned-test.local", 18888, |_, p| {
+                Ok(vec![addr("[fe80::1]", p), addr("192.168.1.77", p)])
+            })
+            .unwrap();
+        // IPv6 is skipped, the client's tcp: parser cannot take it.
+        assert_eq!(client_port(name), "tcp:192.168.1.77:18888");
+        // Case of the name does not matter.
+        assert_eq!(
+            client_port("tcp:PINNED-test.LOCAL:18888"),
+            "tcp:192.168.1.77:18888"
+        );
+        // Everything that is not a named tcp: port is untouched.
+        for p in [
+            "tcp:10.0.0.1:18888",
+            "ble:Proxmark5",
+            "/dev/cu.usbmodem1101",
+            "COM3",
+        ] {
+            assert_eq!(client_port(p), p);
+        }
+        // IPv6-only answer: keep the name.
+        cache()
+            .resolve_with("v6only-test.local", 18888, |_, p| {
+                Ok(vec![addr("[fe80::1]", p)])
+            })
+            .unwrap();
+        assert_eq!(
+            client_port("tcp:v6only-test.local:18888"),
+            "tcp:v6only-test.local:18888"
+        );
+        forget_resolution("pinned-test.local", 18888);
+        forget_resolution("v6only-test.local", 18888);
+    }
+
+    #[test]
+    fn a_reachable_cached_address_is_not_looked_up_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let number = listener.local_addr().unwrap().port();
+        cache()
+            .resolve_with("reachable-test.local", number, |_, p| {
+                Ok(vec![addr("127.0.0.1", p)])
+            })
+            .unwrap();
+        let port = format!("tcp:reachable-test.local:{number}");
+        assert!(!refresh_if_unreachable(&port, Duration::from_millis(500)));
+        // Names that were never resolved, addresses and USB have nothing to refresh.
+        assert!(!refresh_if_unreachable(
+            "tcp:never-resolved.local:1",
+            Duration::from_millis(100)
+        ));
+        assert!(!refresh_if_unreachable(
+            "tcp:127.0.0.1:1",
+            Duration::from_millis(100)
+        ));
+        assert!(!refresh_if_unreachable(
+            "/dev/ttyACM0",
+            Duration::from_millis(100)
+        ));
+        forget_resolution("reachable-test.local", number);
     }
 
     #[test]

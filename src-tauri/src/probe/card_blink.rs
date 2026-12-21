@@ -11,6 +11,18 @@
 //! only logged (`log::debug!` and the session log). It writes to USB serial
 //! ports only, once: it never waits for the port and is never repeated.
 //!
+//! macOS and Linux (`#[cfg(unix)]`): also on `tcp:` ports (the BWM answers the
+//! same NG frames over Wi-Fi, with a CRC where USB sends the postamble magic;
+//! `read_ng_response` takes both) and on `ble:` ports. The BWM serves one TCP
+//! client at a time and may still hold the connection of the `proxmark3`
+//! client that has just finished the scan, so over `tcp:` the blink waits a
+//! bounded time (`TCP_RETRY_WINDOW`) for the port lock and retries the
+//! connect. Only the connect: once the link is open the blink runs once, and
+//! any failure after that ends it (a frame may have reached the device).
+//! Over `ble:` the GUI has no link of its own and BLE allows one connection
+//! at a time, so the blink goes through the client (`client_ng::blink`), once,
+//! without waiting for the link.
+//!
 //! "Busy" means two things: the per-port lock is taken (a one-shot or
 //! streaming client is running), or the interactive session's client has the
 //! port open (`ManagedPm5Session::is_active_on`; that session holds the lock
@@ -24,13 +36,20 @@
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use tokio::time::sleep;
 
 use crate::error::AppError;
+#[cfg(not(unix))]
 use crate::pm3::connection;
 use crate::pm5::commands::CMD_PM5_RGB_SET;
+#[cfg(unix)]
+use crate::probe::client_ng;
 use crate::probe::ng_protocol::{build_ng_frame, port_serial_lock, read_ng_response};
+#[cfg(unix)]
+use crate::probe::transport;
 
 /// Colour shown while the card is on the reader.
 const BLINK_RGB: [u8; 3] = [0, 255, 0];
@@ -44,6 +63,27 @@ const FLASH_ON: Duration = Duration::from_millis(200);
 const FLASH_OFF: Duration = Duration::from_millis(150);
 /// USB timeout of the exchange, as for the other direct NG commands.
 const IO_TIMEOUT: Duration = Duration::from_millis(2000);
+/// Timeout of one `tcp:` attempt (scaled up for the network by
+/// `open_stream`). Short, so that a BWM that accepts the connection but does
+/// not answer yet leaves room for another connect.
+#[cfg(unix)]
+const TCP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long a `tcp:` blink keeps trying to get the port lock and the
+/// connection, counted from the scan's end.
+#[cfg(unix)]
+const TCP_RETRY_WINDOW: Duration = Duration::from_millis(2000);
+/// Pause before the first connect retry; it doubles up to `RETRY_PAUSE_MAX`.
+#[cfg(unix)]
+const RETRY_PAUSE_MIN: Duration = Duration::from_millis(100);
+#[cfg(unix)]
+const RETRY_PAUSE_MAX: Duration = Duration::from_millis(400);
+/// How often a taken port lock is looked at during the retry window.
+#[cfg(unix)]
+const LOCK_POLL: Duration = Duration::from_millis(50);
+/// Timeout of the device's reply to each frame of a `ble:` blink, in the
+/// client.
+#[cfg(unix)]
+const BLE_FRAME_WAIT: Duration = Duration::from_millis(2000);
 const BAUDRATE: u32 = 115200;
 /// Same pause after releasing the port as the other direct NG commands: on
 /// Windows a following `proxmark3` spawn fails while the handle is closing.
@@ -101,14 +141,32 @@ pub fn is_pm5_model(model: &str) -> bool {
 
 /// Whether a blink applies to this device and link: a PM5 on a USB serial
 /// port.
+#[cfg(not(unix))]
 pub fn applies_to(model: &str, port: &str) -> bool {
     is_pm5_model(model) && connection::is_usb_serial_port(port)
 }
 
+/// Whether a blink applies to this device and link: a PM5 on a USB serial,
+/// `tcp:` or `ble:` port.
+#[cfg(unix)]
+pub fn applies_to(model: &str, port: &str) -> bool {
+    is_pm5_model(model) && transport::classify_port(port).is_some()
+}
+
 /// All conditions known before the port is tried. A session whose client has
 /// the port open rules the blink out: the GUI would write on its own handle.
+#[cfg(not(unix))]
 pub fn should_blink(model: &str, port: &str, session_active: bool, enabled: bool) -> bool {
     enabled && applies_to(model, port) && !session_active
+}
+
+/// All conditions known before the port is tried. A session whose client has
+/// the port open rules out a blink on USB and `tcp:`, where the GUI writes on
+/// its own stream; over `ble:` such a session is the way to blink, the blink
+/// runs inside it.
+#[cfg(unix)]
+pub fn should_blink(model: &str, port: &str, session_active: bool, enabled: bool) -> bool {
+    enabled && applies_to(model, port) && (!session_active || transport::is_ble_port(port))
 }
 
 /// Per flash: send green, wait `on`, send the release frame, each with its
@@ -165,6 +223,7 @@ fn note(text: &str) {
 
 /// Blink once on the USB serial `port` if nothing else uses it: the port lock
 /// is not waited for, and a failed blink is not repeated.
+#[cfg(not(unix))]
 async fn blink_usb(port: &str) -> Result<(), AppError> {
     let guard = port_serial_lock(port)
         .try_lock_owned()
@@ -187,8 +246,112 @@ async fn blink_usb(port: &str) -> Result<(), AppError> {
 }
 
 /// Blink once on `port` if nothing else uses it.
+#[cfg(not(unix))]
 async fn blink(port: &str) -> Result<(), AppError> {
     blink_usb(port).await
+}
+
+/// Retry window of a blink on `port`: `tcp:` retries the connect, USB does
+/// not.
+#[cfg(unix)]
+fn retry_window(port: &str) -> Duration {
+    if transport::is_network_port(port) {
+        TCP_RETRY_WINDOW
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Open the link, trying again until `deadline` while the connect fails, then
+/// flash once. Nothing is retried after the link is open: from the first
+/// frame on, a write may have reached the device. The failed attempt's stream
+/// is gone before each pause, so a BWM that serves one client at a time can
+/// take the next connection.
+#[cfg(unix)]
+fn blink_until(port: &str, deadline: Instant) -> Result<(), AppError> {
+    let io_timeout = if transport::is_network_port(port) {
+        TCP_ATTEMPT_TIMEOUT
+    } else {
+        IO_TIMEOUT
+    };
+    let mut pause = RETRY_PAUSE_MIN;
+    loop {
+        match transport::open_stream(port, BAUDRATE, io_timeout) {
+            Ok(mut stream) => return blink_on(&mut *stream, FLASHES, FLASH_ON, FLASH_OFF),
+            Err(e) if Instant::now() + pause < deadline => {
+                note(&format!(
+                    "Card blink on {port}: {e}; trying the connect again in {} ms",
+                    pause.as_millis()
+                ));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(RETRY_PAUSE_MAX);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Blink on `port` if nothing else uses it, waiting up to `window` for the
+/// port lock and for the connection. Errors mean "did not (fully) blink".
+#[cfg(unix)]
+async fn blink_within(port: &str, window: Duration) -> Result<(), AppError> {
+    let deadline = Instant::now() + window;
+    let guard = loop {
+        match port_serial_lock(port).try_lock_owned() {
+            Ok(guard) => break guard,
+            Err(_) if Instant::now() < deadline => sleep(LOCK_POLL).await,
+            Err(_) => {
+                return Err(AppError::CommandFailed("port is busy, no blink".into()));
+            }
+        }
+    };
+    let port = port.to_string();
+    let result = tokio::task::spawn_blocking(move || blink_until(&port, deadline))
+        .await
+        .map_err(|e| AppError::CommandFailed(format!("blink task failed: {e}")))?;
+    sleep(RELEASE_PAUSE).await;
+    drop(guard);
+    result
+}
+
+/// Blink over `ble:` through the client, once, if nothing else uses the link.
+/// There is no retry window: the blink is a courtesy, and waiting for the link
+/// would hold up what the user does next. The BLE lock is shared by every
+/// `ble:` port and held by every client the GUI starts, so a taken lock means
+/// the link is busy.
+#[cfg(unix)]
+async fn blink_ble(port: &str) -> Result<(), AppError> {
+    let guard = port_serial_lock(port)
+        .try_lock_owned()
+        .map_err(|_| AppError::CommandFailed("the BLE link is busy, no blink".into()))?;
+    let params = client_ng::BlinkParams {
+        flashes: FLASHES,
+        on: FLASH_ON,
+        off: FLASH_OFF,
+        wait: BLE_FRAME_WAIT,
+    };
+    let started = Instant::now();
+    let owned = port.to_string();
+    let result = tokio::task::spawn_blocking(move || client_ng::blink(&owned, &params))
+        .await
+        .map_err(|e| AppError::CommandFailed(format!("blink task failed: {e}")))?;
+    note(&format!(
+        "Card blink on {port} took {} ms ({})",
+        started.elapsed().as_millis(),
+        if result.is_ok() { "ok" } else { "failed" }
+    ));
+    sleep(RELEASE_PAUSE).await;
+    drop(guard);
+    result
+}
+
+/// Blink once on `port` if nothing else uses it.
+#[cfg(unix)]
+async fn blink(port: &str) -> Result<(), AppError> {
+    if transport::is_ble_port(port) {
+        return blink_ble(port).await;
+    }
+    blink_within(port, retry_window(port)).await
 }
 
 /// Called when a scan found a card. Returns at once; the blink runs on its
@@ -285,8 +448,197 @@ mod tests {
         // the message proves the lock was checked first.
         let port = "/dev/ttyACM99";
         let _held = port_serial_lock(port).lock_owned().await;
-        let err = blink_usb(port).await.expect_err("busy").to_string();
+        let err = blink(port).await.expect_err("busy").to_string();
         assert!(err.contains("busy"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn applies_to_pm5_on_tcp_and_ble() {
+        assert!(applies_to("Proxmark5", "tcp:192.168.4.1:18888"));
+        assert!(applies_to("Proxmark5", "ble:Proxmark5"));
+        assert!(!applies_to("Proxmark3 RDV4", "tcp:192.168.4.1:18888"));
+        assert!(!applies_to("Proxmark3 RDV4", "ble:Proxmark5"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ble_blinks_only_when_enabled_with_or_without_a_session() {
+        assert!(!should_blink("Proxmark5", "ble:Proxmark5", false, false));
+        assert!(!should_blink("Proxmark5", "ble:Proxmark5", true, false));
+        // A session holding the BLE link is how the blink is sent, not a
+        // reason to skip.
+        assert!(should_blink("Proxmark5", "ble:Proxmark5", false, true));
+        assert!(should_blink("Proxmark5", "ble:Proxmark5", true, true));
+        // Over tcp: a session owns the connection: no blink.
+        assert!(!should_blink(
+            "Proxmark5",
+            "tcp:192.168.4.1:18888",
+            true,
+            true
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_tcp_retries_the_connect() {
+        assert_eq!(retry_window("tcp:Proxmark5.local:18888"), TCP_RETRY_WINDOW);
+        assert_eq!(retry_window("/dev/ttyACM0"), Duration::ZERO);
+    }
+
+    /// Response to CMD_PM5_RGB_SET over `tcp:`: a real CRC (high byte first)
+    /// where USB sends the postamble magic.
+    #[cfg(unix)]
+    const OK_RESPONSE_WITH_CRC: [u8; 12] = [
+        0x50, 0x4d, 0x33, 0x62, 0x00, 0x80, 0x00, 0x00, 0x78, 0x01, 0x77, 0xdc,
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn crc_response_is_accepted_like_the_usb_one() {
+        let resp = read_ng_response(&mut Cursor::new(OK_RESPONSE_WITH_CRC)).expect("crc frame");
+        assert_eq!((resp.status, resp.cmd), (0, CMD_PM5_RGB_SET));
+    }
+
+    /// A free loopback port number (nothing listens on it afterwards).
+    #[cfg(unix)]
+    fn free_port_number() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    /// The stand-in's thread: the bytes of its first connection and whether
+    /// a second connection came in.
+    #[cfg(unix)]
+    type FakeBwm = std::thread::JoinHandle<(Vec<u8>, bool)>;
+
+    /// What a BWM stand-in on loopback does with each connection.
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum Bwm {
+        /// Answer every frame of one blink with the CRC-style response.
+        Answers,
+        /// Read the first frame, then close without an answer.
+        DropsAfterTheFirstFrame,
+    }
+
+    /// A BWM stand-in on loopback. With `late`, the port does not listen for
+    /// the first 300 ms (connects are refused). The thread returns the bytes
+    /// of the first connection and whether a second connection came in by
+    /// the time `done` is signalled.
+    #[cfg(unix)]
+    fn fake_bwm(behaviour: Bwm, late: bool) -> (String, std::sync::mpsc::Sender<()>, FakeBwm) {
+        let number = free_port_number();
+        let early =
+            (!late).then(|| std::net::TcpListener::bind(("127.0.0.1", number)).expect("bind"));
+        let port = format!("tcp:127.0.0.1:{number}");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let listener = early.unwrap_or_else(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                std::net::TcpListener::bind(("127.0.0.1", number)).expect("late bind")
+            });
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut seen = Vec::new();
+            let frames = match behaviour {
+                Bwm::Answers => FLASHES * 2,
+                Bwm::DropsAfterTheFirstFrame => 1,
+            };
+            for _ in 0..frames {
+                let mut request = [0u8; 13];
+                conn.read_exact(&mut request).expect("read request");
+                seen.extend_from_slice(&request);
+                if let Bwm::Answers = behaviour {
+                    conn.write_all(&OK_RESPONSE_WITH_CRC).expect("write reply");
+                }
+            }
+            drop(conn);
+            // A second connect would be queued by the kernel even if never
+            // accepted, so a non-blocking accept after the blink is over sees it.
+            let _ = done_rx.recv();
+            listener.set_nonblocking(true).expect("nonblocking");
+            let second = listener.accept().is_ok();
+            (seen, second)
+        });
+        (port, done_tx, handle)
+    }
+
+    #[cfg(unix)]
+    const TEST_WINDOW: Duration = Duration::from_secs(5);
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blink_over_tcp_sends_the_flashes_then_release() {
+        let (port, done, device) = fake_bwm(Bwm::Answers, false);
+        blink_within(&port, TEST_WINDOW)
+            .await
+            .expect("blink over tcp");
+        done.send(()).unwrap();
+        let (seen, second) = device.join().expect("device thread");
+        assert_eq!(seen, full_sequence());
+        assert!(!second, "one blink, one connection");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blink_over_tcp_retries_a_refused_connect() {
+        let (port, done, device) = fake_bwm(Bwm::Answers, true);
+        blink_within(&port, TEST_WINDOW)
+            .await
+            .expect("blink after refusal");
+        done.send(()).unwrap();
+        assert_eq!(device.join().expect("device thread").0, full_sequence());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_blink_whose_frame_was_sent_is_not_repeated() {
+        // The connection is open and the first frame went out, then the link
+        // dies: the blink ends with the error (after its own release frame on
+        // the same connection) and there is no second connection, so no frame
+        // is sent twice, although the retry window is far from over.
+        let (port, done, device) = fake_bwm(Bwm::DropsAfterTheFirstFrame, false);
+        blink_within(&port, TEST_WINDOW)
+            .await
+            .expect_err("link died");
+        done.send(()).unwrap();
+        let (seen, second) = device.join().expect("device thread");
+        assert_eq!(seen, rgb_frame([0, 255, 0]));
+        assert!(!second, "the blink was tried again after a frame was sent");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blink_over_tcp_gives_up_after_the_retry_window() {
+        let port = format!("tcp:127.0.0.1:{}", free_port_number());
+        let started = Instant::now();
+        let err = blink_within(&port, Duration::from_millis(500))
+            .await
+            .expect_err("nothing listens")
+            .to_string();
+        assert!(err.contains("127.0.0.1"), "{err}");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(300),
+            "gave up too early: {took:?}"
+        );
+        assert!(took < Duration::from_secs(3), "gave up too late: {took:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn blink_waits_for_a_port_lock_that_is_released_in_time() {
+        let (port, done, device) = fake_bwm(Bwm::Answers, false);
+        let held = port_serial_lock(&port).lock_owned().await;
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(200)).await;
+            drop(held);
+        });
+        blink_within(&port, TEST_WINDOW)
+            .await
+            .expect("blink after the lock");
+        done.send(()).unwrap();
+        assert_eq!(device.join().expect("device thread").0, full_sequence());
     }
 
     /// What a complete blink sends: green and release, once per flash.

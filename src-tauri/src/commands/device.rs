@@ -67,11 +67,19 @@ pub async fn detect_device(
             // The client is bundled beside phosphor.exe, so that message is
             // almost always wrong. It is especially confusing on an iCopy-X,
             // where the real cause is that the device was not in PC mode.
+            #[cfg(unix)]
+            let wireless_message = connection::wireless_not_found_message();
             let user_message = match &e {
                 AppError::CommandFailed(msg) if msg.contains("Failed to spawn proxmark3") => {
                     "Proxmark3 client could not be started. Reinstall Phosphor, or make \
                      sure proxmark3.exe is in the same folder as phosphor.exe."
                         .to_string()
+                }
+                // A wireless port in play: say what applies to it, not the
+                // USB-side advice (PC mode, Windows driver steps).
+                #[cfg(unix)]
+                AppError::DeviceNotFound if wireless_message.is_some() => {
+                    wireless_message.clone().unwrap_or_default()
                 }
                 AppError::DeviceNotFound => {
                     "No Proxmark3 responded. If your device has a PC mode (iCopy-X and \
