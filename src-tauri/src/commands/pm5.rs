@@ -1,11 +1,15 @@
 use crate::flasher;
 use crate::pm3::connection::ManagedPm5Session;
+#[cfg(unix)]
+use crate::pm5::ble_pairing::{self, BleStatus, ChangeResult, PairingAction};
 use crate::pm5::bwm::{parse_battery_status, BwmBatteryStatus};
 use crate::pm5::cep::{parse_cep_status, CepStatus};
 use crate::pm5::fpga::FpgaStatus;
 use crate::pm5::hardware::{parse_factory_info, AntennaStatus, FactoryInfo};
 use crate::pm5::rgb_power::{PowerStatus, RgbStatus};
 use crate::pm5::update_pipeline::{self, UpdateCheckResult};
+#[cfg(unix)]
+use crate::pm5::wifi::{self, BlePairing, LinkKind, WifiReport};
 use crate::probe::ng_protocol;
 use tauri::{AppHandle, State};
 
@@ -183,4 +187,113 @@ pub async fn pm5_session_send(
 pub async fn pm5_session_stop(state: State<'_, ManagedPm5Session>) -> Result<(), String> {
     state.stop().await;
     Ok(())
+}
+
+// BWM Wi-Fi setup and BLE pairing (macOS and Linux only).
+
+/// The kind of link behind `port`, so the Wi-Fi dialog can tell BLE from USB
+/// before the user types a password.
+#[cfg(unix)]
+#[tauri::command]
+pub fn bwm_wifi_link(port: String) -> LinkKind {
+    wifi::link_kind(&port)
+}
+
+/// Whether the BWM requires pairing on its BLE link (`pm5 bwm ble status`).
+/// Without pairing the BLE link is unencrypted.
+#[cfg(unix)]
+#[tauri::command]
+pub async fn bwm_ble_pairing(app: AppHandle, port: String) -> Result<BlePairing, String> {
+    wifi::ble_pairing(&app, &port).await
+}
+
+/// Join the BWM to a Wi-Fi network (`pm5 bwm wifi on --ssid ... --pwd ...`) over
+/// the active link.
+///
+/// The password only lives in this call and in the argument list of a one-shot
+/// client that runs with `--incognito`, so the client writes neither its
+/// history nor its session log. It is never logged by the GUI either (see
+/// `logging::redact_secrets`). While the client runs, the argument list is
+/// visible to other local users of this Mac (`ps`).
+///
+/// Over BLE the link is unencrypted unless the BWM requires pairing, so the
+/// setup is refused then, with no override (security policy). The BWM is
+/// asked here, not trusted from the frontend; a state that cannot be read
+/// counts as "not required".
+#[cfg(unix)]
+#[tauri::command]
+pub async fn bwm_wifi_start(
+    app: AppHandle,
+    port: String,
+    ssid: String,
+    pwd: String,
+) -> Result<WifiReport, String> {
+    let link = wifi::link_kind(&port);
+    if link == LinkKind::Ble {
+        let pairing = wifi::ble_pairing(&app, &port)
+            .await
+            .unwrap_or(BlePairing::Unknown);
+        wifi::check_setup_allowed(link, pairing).map_err(|e| e.to_string())?;
+    }
+    wifi::execute(
+        &app,
+        &port,
+        wifi::Action::Up {
+            ssid: &ssid,
+            pwd: &pwd,
+        },
+    )
+    .await
+}
+
+/// The BWM's BLE settings (`pm5 bwm ble status`): pairing, whether the PIN is
+/// the factory one, bonded devices. The PIN itself is never returned.
+#[cfg(unix)]
+#[tauri::command]
+pub async fn bwm_ble_status(app: AppHandle, port: String) -> Result<BleStatus, String> {
+    ble_pairing::read_status(&app, &port).await
+}
+
+/// Turn BLE pairing on with a PIN, change the PIN, turn pairing off or forget
+/// the bonded devices, then read the state back. Which of these may run over
+/// a `ble:` link is decided in `ble_pairing::check_allowed` against the BWM's
+/// own answer. `confirmed` is the user's consent for turning pairing off or
+/// forgetting bonds over a paired BLE link.
+#[cfg(unix)]
+#[tauri::command]
+pub async fn bwm_ble_pairing_change(
+    app: AppHandle,
+    port: String,
+    action: PairingAction,
+    pin: Option<String>,
+    confirmed: bool,
+) -> Result<ChangeResult, String> {
+    ble_pairing::change(&app, &port, action, pin.as_deref(), confirmed).await
+}
+
+/// Ask the BWM for its Wi-Fi state and IP (`pm5 bwm wifi status`).
+#[cfg(unix)]
+#[tauri::command]
+pub async fn bwm_wifi_status(app: AppHandle, port: String) -> Result<WifiReport, String> {
+    wifi::execute(&app, &port, wifi::Action::Status).await
+}
+
+/// Tear down Wi-Fi on the BWM (`pm5 bwm wifi off`), back to BLE only.
+#[cfg(unix)]
+#[tauri::command]
+pub async fn bwm_wifi_stop(app: AppHandle, port: String) -> Result<WifiReport, String> {
+    wifi::execute(&app, &port, wifi::Action::Stop).await
+}
+
+/// Let device detection try `tcp_port` (the BWM's Wi-Fi address), so the GUI
+/// can reconnect over it. Not persisted: add it to the `tcp-ports` file for
+/// that.
+#[cfg(unix)]
+#[tauri::command]
+pub fn bwm_wifi_adopt_port(tcp_port: String) -> Result<(), String> {
+    if crate::probe::transport::add_session_tcp_port(&tcp_port) {
+        Ok(())
+    } else {
+        Err("Not a valid tcp:<host>:<port> address.".to_string())
+    }
 }

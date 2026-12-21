@@ -259,8 +259,51 @@ pub fn session_log_path() -> Option<PathBuf> {
 }
 
 /// Append text to the session log. Never panics, never blocks for long.
+///
+/// macOS/Linux: every write goes through `redact_secrets`, so no caller has
+/// to remember it and a command line echoed in the client's raw output is
+/// covered as well.
 pub fn log(text: &str) {
+    #[cfg(unix)]
+    let text = &redact_secrets(text);
     write_raw(text);
+}
+
+#[cfg(unix)]
+static SECRET_ARG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r#"(--pwd(?:=|\s+))("[^"]*"|'[^']*'|\S+)"#).expect("bad secret regex")
+});
+
+// `-k`/`--key` is the BLE PIN only in `pm5 bwm ble pairing`; elsewhere (`hf mf
+// ... -k`) it is a card key the log is meant to show, so only that command's
+// value is blanked. A placeholder like `<6 digits>` in the client's hints is
+// left alone.
+#[cfg(unix)]
+static PAIRING_KEY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(pm5 bwm ble pairing\b[^\n]*?(?:-k|--key)(?:=|\s+))("[^"]*"|'[^']*'|[^\s<]\S*)"#,
+    )
+    .expect("bad pairing key regex")
+});
+
+// `pm5 bwm ble status` prints the PIN: `Pairing... required, passkey 482913`,
+// with colour codes around the digits.
+#[cfg(unix)]
+static PASSKEY_OUT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)(passkey\s+(?:\x1b\[[0-9;]*m)*)[0-9]{6}").expect("bad passkey regex")
+});
+
+/// Blank the secrets the GUI can send or read back, quoted or not: the value
+/// of `--pwd` (Wi-Fi password of `pm5 bwm wifi on`), the `-k`/`--key` value of
+/// `pm5 bwm ble pairing` (BLE PIN) and the PIN that `pm5 bwm ble status`
+/// prints. The log, the terminal panel and error messages all quote commands
+/// and output, so the one place that knows what a secret looks like is here,
+/// at the sinks, rather than at every call site.
+#[cfg(unix)]
+pub fn redact_secrets(text: &str) -> String {
+    let text = SECRET_ARG_RE.replace_all(text, "${1}***");
+    let text = PAIRING_KEY_RE.replace_all(&text, "${1}***");
+    PASSKEY_OUT_RE.replace_all(&text, "${1}******").into_owned()
 }
 
 fn write_raw(text: &str) {
@@ -397,6 +440,96 @@ pub fn get_session_log_path() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn redacts_the_wifi_password_in_every_spelling() {
+        let cases = [
+            (r#"pm5 bwm wifi on --ssid "Home" --pwd "p w;d""#, r#"pm5 bwm wifi on --ssid "Home" --pwd ***"#),
+            (r#"pm5 bwm wifi on --ssid Home --pwd 'pa"ss'"#, r#"pm5 bwm wifi on --ssid Home --pwd ***"#),
+            ("pm5 bwm wifi on --ssid Home --pwd hunter22x", "pm5 bwm wifi on --ssid Home --pwd ***"),
+            ("pm5 bwm wifi on --pwd=hunter22x --udp", "pm5 bwm wifi on --pwd=*** --udp"),
+            (
+                "[+] execute command from commandline: pm5 bwm wifi on --ssid \"A\" --pwd \"x y\"\nnext line",
+                "[+] execute command from commandline: pm5 bwm wifi on --ssid \"A\" --pwd ***\nnext line",
+            ),
+        ];
+        for (input, expected) in cases {
+            let out = redact_secrets(input);
+            assert_eq!(out, expected);
+            assert!(!out.contains("hunter22x") && !out.contains("x y") && !out.contains("p w"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redacts_the_ble_pin_in_commands_and_status_output() {
+        let cases = [
+            (
+                "pm5 bwm ble pairing --on -k 482913",
+                "pm5 bwm ble pairing --on -k ***",
+            ),
+            (
+                "pm5 bwm ble pairing -k 482913",
+                "pm5 bwm ble pairing -k ***",
+            ),
+            (
+                "pm5 bwm ble pairing --key=482913 --on",
+                "pm5 bwm ble pairing --key=*** --on",
+            ),
+            (
+                "[+] execute command from commandline: pm5 bwm ble pairing --on -k \"482913\"",
+                "[+] execute command from commandline: pm5 bwm ble pairing --on -k ***",
+            ),
+            (
+                "[=] Pairing............. required, passkey 482913",
+                "[=] Pairing............. required, passkey ******",
+            ),
+            (
+                "[=] Pairing............. \x1b[32mrequired\x1b[0m, passkey \x1b[33m482913\x1b[0m",
+                "[=] Pairing............. \x1b[32mrequired\x1b[0m, passkey \x1b[33m******\x1b[0m",
+            ),
+        ];
+        for (input, expected) in cases {
+            let out = redact_secrets(input);
+            assert_eq!(out, expected);
+            assert!(!out.contains("482913"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_card_keys_and_pin_placeholders_alone() {
+        for text in [
+            "hf mf rdbl --blk 0 -k FFFFFFFFFFFF",
+            "hf mfdes info -k 00000000000000000000000000000000",
+            "Hint: To change the passkey, use `pm5 bwm ble pairing -k <6 digits>`",
+            "pm5 bwm ble pairing --off",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_text_without_a_password_untouched() {
+        let text = "pm5 bwm wifi on --ssid \"Home\" --udp\nlf t55xx detect";
+        assert_eq!(redact_secrets(text), text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_blocks_in_the_log_never_hold_the_password() {
+        let block = render_command_block(
+            "/dev/ttyACM0",
+            r#"pm5 bwm wifi on --ssid "Home" --pwd "topsecret1""#,
+            12,
+            Some(0),
+            "[+] execute command from commandline: pm5 bwm wifi on --ssid \"Home\" --pwd \"topsecret1\"",
+            None,
+        );
+        assert!(!redact_secrets(&block).contains("topsecret1"));
+    }
 
     #[test]
     fn session_log_is_created_and_written() {

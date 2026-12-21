@@ -1,6 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { TerminalPanel } from '../shared/TerminalPanel';
+
+// Wi-Fi setup and BLE pairing exist on macOS and Linux only. `__WIRELESS__`
+// is false in a Windows build (vite.config.ts); the unused lazy() below is
+// then dropped as pure, so that bundle has no BwmWirelessControls chunk.
+const BwmWirelessControls = /* @__PURE__ */ lazy(() => import('./BwmWirelessControls'));
 
 export interface BwmBatteryStatus {
   voltage_mv: number;
@@ -141,6 +146,11 @@ export function BwmPanel({ port, canAccessBwm, pollIntervalMs = 5000 }: BwmPanel
           >
             POLL: {pollingEnabled ? 'ON' : 'OFF'}
           </button>
+          {__WIRELESS__ && (
+            <Suspense fallback={null}>
+              <BwmWirelessControls port={port} />
+            </Suspense>
+          )}
           <span style={{ color: 'var(--green-dim)', fontSize: '11px' }}>
             {port ? `PORT ${port}` : 'NO PORT'} · {pollIntervalMs / 1000}s
           </span>

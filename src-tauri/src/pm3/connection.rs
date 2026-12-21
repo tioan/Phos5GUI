@@ -51,11 +51,19 @@ fn emit_to_terminal(app: &AppHandle, text: &str, is_error: bool) {
 /// through `emit_output` would log every line a second time as `[out]` and
 /// make one command look like two.
 pub fn emit_command_output(app: &AppHandle, text: &str) {
+    // macOS/Linux: the BWM dialogs' commands carry secrets, see `emit_output`.
+    #[cfg(unix)]
+    let text = &crate::logging::redact_secrets(text);
     emit_to_terminal(app, text, false);
 }
 
 /// Emit raw PM3 output to the frontend terminal panel AND write to debug log.
 pub fn emit_output(app: &AppHandle, text: &str, is_error: bool) {
+    // macOS/Linux: the client echoes the command line it runs, and `pm5 bwm
+    // wifi on` carries a password: nothing may reach the terminal panel or
+    // the log with it (the log redacts on its own, see `logging::log`).
+    #[cfg(unix)]
+    let text = &crate::logging::redact_secrets(text);
     emit_to_terminal(app, text, is_error);
     // Append to the SESSION log rather than writing a file per chunk.
     //
@@ -297,6 +305,40 @@ pub async fn run_t55xx_memory_command(
     }
 }
 
+/// Whether a command must not reach the client's history and session log.
+///
+/// The client writes every command line to `history.txt` and every command
+/// with its output to its session log in its state directory; `--incognito`
+/// stops both. That matters for:
+/// - `pm5 bwm wifi on`, which carries the Wi-Fi password (`--pwd`);
+/// - `pm5 bwm ble pairing`, which carries the BLE PIN (`-k`);
+/// - `pm5 bwm ble status`, whose output prints the BLE PIN.
+#[cfg(unix)]
+fn needs_incognito(cmd: &str) -> bool {
+    let cmd = cmd.trim_start();
+    cmd.contains("--pwd")
+        || cmd.starts_with("pm5 bwm wifi on")
+        || cmd.starts_with("pm5 bwm ble pairing")
+        || cmd.starts_with("pm5 bwm ble status")
+}
+
+/// macOS/Linux: the arguments of a one-shot client run,
+/// `proxmark3 -p <port> -f -c <cmd>`.
+///
+/// `--incognito` goes first, before `-f`: the client reads its options in
+/// order, and with `-f --incognito` a log file is still created (checked on
+/// hardware). Every one-shot spawn on macOS/Linux builds its arguments here,
+/// so no path can forget it.
+#[cfg(unix)]
+pub(crate) fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(6);
+    if needs_incognito(cmd) {
+        args.push("--incognito");
+    }
+    args.extend(["-p", port, "-f", "-c", cmd]);
+    args
+}
+
 async fn execute_pm3(
     app: &AppHandle,
     port: &str,
@@ -363,10 +405,18 @@ async fn execute_pm3(
         // port mid-spawn.
         let _port_guard = acquire_port_lock(port, wait).await?;
 
+        #[cfg(not(unix))]
         let output_future = app
             .shell()
             .command(scope_name)
             .args(["-p", port, "-f", "-c", cmd])
+            .current_dir(get_dumps_dir())
+            .output();
+        #[cfg(unix)]
+        let output_future = app
+            .shell()
+            .command(scope_name)
+            .args(one_shot_args(port, cmd))
             .current_dir(get_dumps_dir())
             .output();
 
@@ -766,6 +816,30 @@ fn is_long_running(cmd: &str) -> bool {
                 .strip_prefix(l)
                 .is_some_and(|rest| rest.starts_with(' '))
     })
+}
+
+/// macOS/Linux: `run_command` with the caller's own time budget, for commands
+/// that legitimately outlast the default (joining a Wi-Fi network takes ~15 s
+/// plus the DHCP wait). The terminal panel and the session log still get the
+/// command and its output, with secrets redacted by their sinks.
+#[cfg(unix)]
+pub async fn run_command_with_timeout(
+    app: &AppHandle,
+    port: &str,
+    cmd: &str,
+    wait: Duration,
+) -> Result<String, AppError> {
+    emit_output(app, &format!("pm3 --> {}", cmd), false);
+    match execute_pm3(app, port, cmd, wait, false).await {
+        Ok(output) => {
+            emit_command_output(app, &output);
+            Ok(output)
+        }
+        Err(e) => {
+            emit_output(app, &e.to_string(), true);
+            Err(e)
+        }
+    }
 }
 
 /// Run a tag-detection command with a shorter timeout (8s).
@@ -2447,7 +2521,7 @@ async fn run_binary_direct(
     #[cfg(not(target_os = "windows"))]
     {
         let mut command = tokio::process::Command::new(&binary_path);
-        command.args(&["-p", port, "-f", "-c", cmd]);
+        command.args(one_shot_args(port, cmd));
         // See the Windows branch above: without this a timed-out PM3 child is
         // orphaned and keeps holding the serial port.
         command.kill_on_drop(true);
@@ -2563,8 +2637,14 @@ async fn try_sidecar_silent(
         .map_err(|e| AppError::CommandFailed(format!("Sidecar not available: {}", e)))?;
 
     let dumps_dir = get_dumps_dir();
+    #[cfg(not(unix))]
     let output_future = sidecar
         .args(["-p", port, "-f", "-c", cmd])
+        .current_dir(&dumps_dir)
+        .output();
+    #[cfg(unix)]
+    let output_future = sidecar
+        .args(one_shot_args(port, cmd))
         .current_dir(&dumps_dir)
         .output();
 
@@ -2670,6 +2750,50 @@ mod tests {
         session.set_active_port(Some("tcp:PM5.local:18888"));
         assert!(session.is_active_on("tcp:pm5.LOCAL:18888"));
         assert!(!session.is_active_on("/dev/ttyACM0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wifi_bring_up_runs_incognito_and_before_the_f_flag() {
+        let cmd = r#"pm5 bwm wifi on --ssid "Home" --pwd "secret""#;
+        assert_eq!(
+            super::one_shot_args("/dev/cu.usbmodem1", cmd),
+            ["--incognito", "-p", "/dev/cu.usbmodem1", "-f", "-c", cmd]
+        );
+        let args = super::one_shot_args("ble:Proxmark5", cmd);
+        let incognito = args.iter().position(|a| *a == "--incognito").unwrap();
+        let f = args.iter().position(|a| *a == "-f").unwrap();
+        assert!(
+            incognito < f,
+            "with -f first the client still creates a log file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_network_bring_up_is_incognito_too() {
+        let cmd = r#"pm5 bwm wifi on --ssid "Cafe""#;
+        assert_eq!(
+            super::one_shot_args("tcp:10.0.0.2:18888", cmd)[0],
+            "--incognito"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_commands_keep_their_arguments() {
+        for cmd in [
+            "hw version",
+            "pm5 bwm wifi status",
+            "pm5 bwm wifi off",
+            "pm5 bwm ble forget --all",
+            "hf mf rdbl --blk 0 -k FFFFFFFFFFFF",
+        ] {
+            assert_eq!(
+                super::one_shot_args("/dev/cu.usbmodem1", cmd),
+                ["-p", "/dev/cu.usbmodem1", "-f", "-c", cmd]
+            );
+        }
     }
 
     #[cfg(unix)]

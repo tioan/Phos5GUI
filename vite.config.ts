@@ -15,6 +15,9 @@ export default defineConfig(async () => ({
   define: {
     // @ts-expect-error process is a nodejs global
     __WINDOWS__: JSON.stringify(process.env.TAURI_ENV_PLATFORM === "windows"),
+    // Wi-Fi and BLE (BWM dialogs) exist on macOS and Linux only.
+    // @ts-expect-error process is a nodejs global
+    __WIRELESS__: JSON.stringify(process.env.TAURI_ENV_PLATFORM !== "windows"),
   },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`

@@ -310,7 +310,40 @@ pub fn configured_tcp_ports() -> Vec<String> {
         std::env::var("HOME").ok().as_deref(),
     )
     .and_then(|path| std::fs::read_to_string(path).ok());
-    merge_tcp_port_sources(env.as_deref(), file.as_deref())
+    let mut ports = merge_tcp_port_sources(env.as_deref(), file.as_deref());
+    // Ports adopted in this run (Wi-Fi setup dialog) come last in the list,
+    // after the ones the user wrote down, but still ahead of every USB port.
+    for port in session_tcp_ports() {
+        if !ports.iter().any(|p| lock_key(p) == lock_key(&port)) {
+            ports.push(port);
+        }
+    }
+    ports
+}
+
+/// `tcp:` ports added while the GUI runs. Memory only: a config file is the
+/// user's to edit, and the BWM's IP can change with the next DHCP lease.
+static SESSION_TCP_PORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn session_tcp_ports() -> Vec<String> {
+    SESSION_TCP_PORTS
+        .lock()
+        .map(|ports| ports.clone())
+        .unwrap_or_default()
+}
+
+/// Remember `port` for device detection until the GUI exits. Returns false
+/// (and remembers nothing) if it is not a valid `tcp:` port.
+pub fn add_session_tcp_port(port: &str) -> bool {
+    if parse_tcp_port(port).is_none() {
+        return false;
+    }
+    if let Ok(mut ports) = SESSION_TCP_PORTS.lock() {
+        if !ports.iter().any(|p| lock_key(p) == lock_key(port)) {
+            ports.push(port.to_string());
+        }
+    }
+    true
 }
 
 /// Quick check whether a `tcp:` endpoint accepts connections at all. Other
@@ -476,6 +509,26 @@ pub fn open_stream(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn session_ports_join_detection_once_and_only_when_valid() {
+        let port = "tcp:10.250.250.7:18888";
+        assert!(!add_session_tcp_port("tcp:not a host:1"));
+        assert!(!add_session_tcp_port("/dev/ttyACM0"));
+        assert!(!add_session_tcp_port("ble:Proxmark5"));
+        assert!(add_session_tcp_port(port));
+        // Adding the same endpoint again (any case) must not duplicate it.
+        assert!(add_session_tcp_port("tcp:10.250.250.7:18888"));
+        let listed = configured_tcp_ports();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|p| lock_key(p) == lock_key(port))
+                .count(),
+            1
+        );
+        assert!(!listed.iter().any(|p| p.contains("not a host")));
+    }
 
     #[test]
     fn serial_ports_keep_working() {

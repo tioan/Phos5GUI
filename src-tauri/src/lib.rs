@@ -145,6 +145,22 @@ pub fn run() {
             commands::pm5::pm5_session_start,
             commands::pm5::pm5_session_send,
             commands::pm5::pm5_session_stop,
+            #[cfg(unix)]
+            commands::pm5::bwm_wifi_link,
+            #[cfg(unix)]
+            commands::pm5::bwm_ble_pairing,
+            #[cfg(unix)]
+            commands::pm5::bwm_ble_status,
+            #[cfg(unix)]
+            commands::pm5::bwm_ble_pairing_change,
+            #[cfg(unix)]
+            commands::pm5::bwm_wifi_start,
+            #[cfg(unix)]
+            commands::pm5::bwm_wifi_status,
+            #[cfg(unix)]
+            commands::pm5::bwm_wifi_stop,
+            #[cfg(unix)]
+            commands::pm5::bwm_wifi_adopt_port,
             commands::erase::detect_chip,
             commands::erase::wipe_chip,
             commands::saved::save_card,
