@@ -19,6 +19,8 @@ use crate::pm3::output_parser::strip_ansi;
 use crate::probe::ng_protocol::{
     port_serial_lock, probe_device_capabilities, ProbeMethod, ProbeResult,
 };
+#[cfg(unix)]
+use crate::probe::transport;
 
 /// Payload emitted as `pm3-output` events for the live terminal panel.
 #[derive(Debug, Clone, Serialize)]
@@ -175,10 +177,16 @@ fn pm3_scope_names() -> Vec<&'static str> {
 /// Accepts COM1-COM256+ (Windows), /dev/ttyACM0-99, /dev/ttyUSB0-99 (Linux),
 /// and /dev/tty.usbmodem* or /dev/cu.usbmodem* (macOS; port enumeration
 /// returns both, and detection may pick either).
+#[cfg(not(unix))]
 static PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/(tty|cu)\.usbmodem\w+)$")
         .expect("bad port regex")
 });
+/// macOS/Linux: the same USB serial names plus the wireless ports of
+/// `probe::transport` (`tcp:<host>:<port>`), under the same name so that
+/// every check below reads as on Windows.
+#[cfg(unix)]
+static PORT_RE: transport::PortPattern = transport::PortPattern;
 
 /// Regex to extract device and client capability versions from the mismatch error.
 /// Matches: "Capabilities structure version sent by Proxmark3 is not the one expected by this client! (v13 != v11)"
@@ -318,6 +326,9 @@ async fn execute_pm3(
     // One PM3 process at a time per port. The sidecar path locks per-port inside
     // `run_binary_direct`; the scope-name spawns below lock per-port around each
     // spawn. Neither nests, so the shared `port_serial_lock` cannot deadlock.
+    // Network links (tcp:) are slower than USB: stretch the caller's timeout.
+    #[cfg(unix)]
+    let wait = transport::scale_timeout(port, wait);
     // Start the clock BEFORE the binary lookup so the logged duration includes
     // spawn overhead. Without this a "slow" command and a "hung" command look
     // identical in the log.
@@ -1122,7 +1133,13 @@ pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError
         reader: BufReader::new(stdout),
         buffer: String::new(),
     };
+    #[cfg(not(unix))]
     session.wait_for_prompt(PM3_SESSION_PROMPT_TIMEOUT).await?;
+    // Network links (tcp:) are slower than USB.
+    #[cfg(unix)]
+    session
+        .wait_for_prompt(transport::scale_timeout(port, PM3_SESSION_PROMPT_TIMEOUT))
+        .await?;
     Ok(session)
 }
 
@@ -1265,6 +1282,9 @@ where
         ));
     }
 
+    // Network links (tcp:) are slower than USB: stretch the caller's timeout.
+    #[cfg(unix)]
+    let timeout_secs = transport::scale_timeout(port, Duration::from_secs(timeout_secs)).as_secs();
     emit_output(app, &format!("pm3 --> {}", cmd), false);
 
     // Serialise this port with direct serial queries and one-shot command
@@ -1492,6 +1512,15 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String), 
     for port in &candidates {
         emit_output(app, &format!("[=] Knocking on {}...", port), false);
 
+        // A switched-off BWM drops packets instead of refusing them, so the
+        // full probe would burn the tripled detect timeout on every scan.
+        // Skip an unreachable `tcp:` candidate after a short connect attempt.
+        #[cfg(unix)]
+        if !network_port_reachable(port).await {
+            emit_output(app, &format!("[-] {} -- not reachable", port), false);
+            continue;
+        }
+
         match probe_port(app, port).await {
             Ok(output) => {
                 if let Some((model, firmware)) = parse_hw_version(&output) {
@@ -1570,7 +1599,10 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
     // Probe the port under the same per-port lock used by command execution and
     // direct serial queries. `detect_device` no longer holds a global lock, so a
     // probe of COM5 does not block a command on COM4.
+    #[cfg(not(unix))]
     let _port_guard = acquire_port_lock(port, DETECT_TIMEOUT).await?;
+    #[cfg(unix)]
+    let _port_guard = acquire_port_lock(port, detect_timeout_for(port)).await?;
 
     let scope_names = pm3_scope_names();
     let mut first_spawn_error: Option<AppError> = None;
@@ -1582,7 +1614,30 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
             .args(["-p", port, "-f", "-c", "hw version"])
             .output();
 
+        #[cfg(not(unix))]
         let output = match timeout(DETECT_TIMEOUT, output_future).await {
+            Err(_) => {
+                // Port timed out -- likely no device. Skip to next port.
+                return Err(AppError::Timeout(format!(
+                    "Port {} timed out during detection",
+                    port
+                )));
+            }
+            Ok(Err(e)) => {
+                // Spawn failed -- binary not found at this path. Record the error
+                // from the first attempt (PATH lookup) and try the next location.
+                if first_spawn_error.is_none() {
+                    first_spawn_error = Some(AppError::CommandFailed(format!(
+                        "Failed to spawn proxmark3: {}",
+                        e
+                    )));
+                }
+                continue;
+            }
+            Ok(Ok(output)) => output,
+        };
+        #[cfg(unix)]
+        let output = match timeout(detect_timeout_for(port), output_future).await {
             Err(_) => {
                 // Port timed out -- likely no device. Skip to next port.
                 return Err(AppError::Timeout(format!(
@@ -1764,7 +1819,10 @@ async fn probe_device_uncached(
     // Layer 2: Spawn bundled client and capture stderr for capabilities mismatch
     // The Layer 1 probe above already released the per-port lock; take it again so
     // the fallback client spawn shares the exact same lock as direct serial I/O.
+    #[cfg(not(unix))]
     let _port_guard = acquire_port_lock(port, DETECT_TIMEOUT).await?;
+    #[cfg(unix)]
+    let _port_guard = acquire_port_lock(port, detect_timeout_for(port)).await?;
 
     let scope_names = pm3_scope_names();
     let mut first_spawn_error: Option<AppError> = None;
@@ -1776,7 +1834,27 @@ async fn probe_device_uncached(
             .args(["-p", port, "-f", "-c", "hw version"])
             .output();
 
+        #[cfg(not(unix))]
         let output = match timeout(DETECT_TIMEOUT, output_future).await {
+            Err(_) => {
+                return Err(AppError::Timeout(format!(
+                    "Port {} timed out during Layer 2 probe",
+                    port
+                )));
+            }
+            Ok(Err(e)) => {
+                if first_spawn_error.is_none() {
+                    first_spawn_error = Some(AppError::CommandFailed(format!(
+                        "Failed to spawn proxmark3: {}",
+                        e
+                    )));
+                }
+                continue;
+            }
+            Ok(Ok(output)) => output,
+        };
+        #[cfg(unix)]
+        let output = match timeout(detect_timeout_for(port), output_future).await {
             Err(_) => {
                 return Err(AppError::Timeout(format!(
                     "Port {} timed out during Layer 2 probe",
@@ -1868,6 +1946,16 @@ fn build_port_candidates() -> Vec<String> {
         scored = build_fallback_candidates();
     }
 
+    // macOS/Linux: network devices cannot be enumerated. The `tcp:` ports
+    // named in PHOSPHOR_TCP_PORTS or the tcp-ports file are tried after the
+    // USB ports: USB is faster and needs no name lookup.
+    #[cfg(unix)]
+    scored.extend(
+        transport::configured_tcp_ports()
+            .into_iter()
+            .map(|port| (TCP_CANDIDATE_SCORE, port)),
+    );
+
     // Sort by score descending (highest score first)
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
@@ -1884,6 +1972,9 @@ const PORT_FLAG: &str = "--port";
 
 /// Whether `a` and `b` name the same port.
 fn same_port(a: &str, b: &str) -> bool {
+    // macOS/Linux: two spellings of one `tcp:` endpoint are the same port.
+    #[cfg(unix)]
+    let (a, b) = (transport::lock_key(a), transport::lock_key(b));
     a == b
 }
 
@@ -1946,7 +2037,49 @@ fn prefer_cli_ports(cli: &[String], candidates: Vec<String>) -> Vec<String> {
 /// Whether `port` is a USB serial port (COM*, /dev/ttyACM*, /dev/ttyUSB*,
 /// /dev/tty.usbmodem*, /dev/cu.usbmodem*), the ports the card blink writes to.
 pub(crate) fn is_usb_serial_port(port: &str) -> bool {
+    // macOS/Linux: `PORT_RE` also takes the wireless ports.
+    #[cfg(unix)]
+    if transport::is_wireless_port(port) {
+        return false;
+    }
     PORT_RE.is_match(port)
+}
+
+/// Score of a `tcp:` candidate: below every serial port (they start at 10).
+/// USB is faster and needs no name lookup, so a network port is only tried
+/// when no serial port answered. The sort is stable: equal scores keep their
+/// listing order.
+#[cfg(unix)]
+const TCP_CANDIDATE_SCORE: u32 = 8;
+// The lowest serial score is 10 (the base of `score_port`).
+#[cfg(unix)]
+const _: () = assert!(TCP_CANDIDATE_SCORE < 10);
+
+/// Probe timeout for `port` during device detection: `DETECT_TIMEOUT`,
+/// stretched for network links.
+#[cfg(unix)]
+fn detect_timeout_for(port: &str) -> Duration {
+    transport::scale_timeout(port, DETECT_TIMEOUT)
+}
+
+/// Fast reachability gate for `tcp:` candidates (USB ports always pass).
+/// Name resolution is not covered by the connect timeout, so the whole check
+/// is bounded here as well; a host name gets `RESOLVE_TIMEOUT` on top, since
+/// mDNS lookups on macOS take several seconds.
+#[cfg(unix)]
+async fn network_port_reachable(port: &str) -> bool {
+    if !transport::is_network_port(port) {
+        return true;
+    }
+    let mut bound = transport::REACHABILITY_TIMEOUT * 2;
+    if transport::needs_name_resolution(port) {
+        bound += transport::RESOLVE_TIMEOUT;
+    }
+    let owned = port.to_string();
+    let check = tokio::task::spawn_blocking(move || {
+        transport::is_reachable(&owned, transport::REACHABILITY_TIMEOUT)
+    });
+    matches!(timeout(bound, check).await, Ok(Ok(true)))
 }
 
 /// Score a port based on heuristics: prefer ACM over USB on Linux,
@@ -2333,6 +2466,41 @@ mod tests {
         terminal_lines, validate_interactive_command,
     };
     use super::{parse_port_args, prefer_cli_ports, ManagedPm5Session};
+
+    #[cfg(unix)]
+    #[test]
+    fn port_flag_takes_tcp_ports_once_per_endpoint() {
+        let (valid, invalid) = parse_port_args([
+            "phosphor",
+            "--port",
+            "tcp:PM5.local:18888",
+            "--port=tcp:pm5.LOCAL:18888",
+            "--port",
+            "/dev/cu.usbmodem1101",
+            "--port=tcp:x:0",
+        ]);
+        assert_eq!(valid, ["tcp:PM5.local:18888", "/dev/cu.usbmodem1101"]);
+        assert_eq!(invalid, ["tcp:x:0"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_matches_a_tcp_port_in_any_host_case() {
+        let session = ManagedPm5Session::new();
+        session.set_active_port(Some("tcp:PM5.local:18888"));
+        assert!(session.is_active_on("tcp:pm5.LOCAL:18888"));
+        assert!(!session.is_active_on("/dev/ttyACM0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tcp_candidates_come_after_usb_and_get_longer_probes() {
+        use super::{detect_timeout_for, is_usb_serial_port, DETECT_TIMEOUT};
+        assert_eq!(detect_timeout_for("/dev/cu.usbmodem1101"), DETECT_TIMEOUT);
+        assert!(detect_timeout_for("tcp:Proxmark5.local:18888") > DETECT_TIMEOUT);
+        assert!(is_usb_serial_port("/dev/ttyACM0"));
+        assert!(!is_usb_serial_port("tcp:10.0.0.2:18888"));
+    }
 
     #[test]
     fn port_flag_accepts_both_spellings_in_order_and_repeated() {

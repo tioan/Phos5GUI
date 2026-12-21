@@ -6,6 +6,8 @@ use tokio::time::sleep;
 
 use crate::commands::firmware::FirmwareProgress;
 use crate::error::AppError;
+#[cfg(unix)]
+use crate::probe::transport;
 
 /// How the PM5 device is brought into the bootloader over USB-CDC.
 ///
@@ -89,6 +91,9 @@ pub async fn flash_via_client_flasher(
     bootrom_path: &Path,
     fullimage_path: &Path,
 ) -> Result<(), AppError> {
+    // Flashing must not run over a link that can drop mid-write.
+    #[cfg(unix)]
+    transport::require_usb_for_flashing(port, "Firmware flashing")?;
     if let Err(_) = crate::flasher::client_flasher::flash_with_proxmark3(
         app,
         port,

@@ -14,6 +14,8 @@ use crate::pm5::capabilities::{
     evaluate_capabilities, VersionMatchStatus, CLIENT_CAPABILITIES_VERSION,
 };
 use crate::probe::ng_protocol::ProbeMethod;
+#[cfg(unix)]
+use crate::probe::transport;
 
 // ---------------------------------------------------------------------------
 // State — holds the running flash child process (if any) for cancellation
@@ -72,6 +74,8 @@ const VALID_VARIANTS: &[&str] = &[
     "pm5-bwm",
 ];
 
+// USB ports only: this regex is deliberately NOT extended with the wireless
+// ports because everything that uses it flashes firmware.
 static PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/(tty|cu)\.usbmodem\w+)$")
         .expect("bad port regex")
@@ -130,6 +134,9 @@ pub async fn flash_pm5_firmware(
     port: String,
     variant: String,
 ) -> Result<(), String> {
+    // Say why a tcp: port is refused instead of calling it an invalid port.
+    #[cfg(unix)]
+    transport::require_usb_for_flashing(&port, "Firmware flashing").map_err(|e| e.to_string())?;
     if !PORT_RE.is_match(&port) {
         return Err(format!("Invalid port: {}", port));
     }
@@ -354,6 +361,9 @@ pub async fn flash_firmware(
     }
 
     // Validate port
+    // Say why a tcp: port is refused instead of calling it an invalid port.
+    #[cfg(unix)]
+    transport::require_usb_for_flashing(&port, "Firmware flashing")?;
     if !PORT_RE.is_match(&port) {
         return Err(AppError::CommandFailed(format!("Invalid port: {}", port)));
     }

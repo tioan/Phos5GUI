@@ -9,6 +9,8 @@ use crate::error::AppError;
 use crate::flasher::client_flasher;
 use crate::pm5::bwm::parse_battery_status;
 use crate::probe::ng_protocol;
+#[cfg(unix)]
+use crate::probe::transport;
 
 #[derive(Debug, Clone, Serialize)]
 struct FlashProgress {
@@ -76,6 +78,9 @@ fn resolve_pm5_firmware(app: &AppHandle, variant: &str) -> Result<(PathBuf, Path
 /// 3) FPGA bitstream load
 /// 4) Verify BWM + FPGA status
 pub async fn pm5_provision(app: &AppHandle, port: &str, variant: &str) -> Result<String, AppError> {
+    // Flashing must not run over a link that can drop mid-write.
+    #[cfg(unix)]
+    transport::require_usb_for_flashing(port, "PM5 provisioning")?;
     let variant = variant.to_lowercase();
     if variant != "standard" && variant != "bwm" {
         return Err(AppError::CommandFailed(format!(

@@ -7,6 +7,8 @@ use tokio::task::spawn_blocking;
 
 use crate::commands::firmware::FirmwareProgress;
 use crate::error::AppError;
+#[cfg(unix)]
+use crate::probe::transport;
 
 fn resolve_proxmark3_binary() -> Result<PathBuf, AppError> {
     let exe_name = if cfg!(target_os = "windows") {
@@ -136,6 +138,9 @@ pub async fn flash_with_proxmark3(
     bootrom_path: &Path,
     fullimage_path: &Path,
 ) -> Result<(), AppError> {
+    // Flashing must not run over a link that can drop mid-write.
+    #[cfg(unix)]
+    transport::require_usb_for_flashing(port, "Firmware flashing")?;
     let bin = resolve_proxmark3_binary()?;
     let bootrom = bootrom_path.to_string_lossy().into_owned();
     let fullimage = fullimage_path.to_string_lossy().into_owned();
@@ -273,6 +278,9 @@ pub async fn flash_with_pm3_flash_all(
     bootrom_path: &Path,
     fullimage_path: &Path,
 ) -> Result<(), AppError> {
+    // Flashing must not run over a link that can drop mid-write.
+    #[cfg(unix)]
+    transport::require_usb_for_flashing(port, "Firmware flashing")?;
     let bin = resolve_pm3_flash_all_binary()?;
     let bootrom = bootrom_path.to_string_lossy().into_owned();
     let fullimage = fullimage_path.to_string_lossy().into_owned();
@@ -383,6 +391,9 @@ pub async fn flash_with_pm3_flash_all(
 /// Enter bootloader via software command `hw bootloader` through the patched
 /// client. The patched client connects despite a capabilities-version mismatch.
 pub async fn enter_bootloader_software(port: &str) -> Result<(), AppError> {
+    // Flashing must not run over a link that can drop mid-write.
+    #[cfg(unix)]
+    transport::require_usb_for_flashing(port, "Entering the bootloader")?;
     let bin = resolve_proxmark3_binary()?;
     let args: Vec<String> = vec![port.to_string(), "hw bootloader".to_string()];
     run_blocking_command(&bin, &args)?;
