@@ -190,6 +190,61 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// Build a response NG frame, as a device would send it.
+///
+/// Used where the GUI gets a reply as decoded fields (relayed through the
+/// client for `ble:` ports) and hands it to the same `read_ng_response` as a
+/// reply read from a wire, so there is one decoder for every transport.
+#[cfg(unix)]
+pub(crate) fn build_ng_response(cmd: u16, status: i8, reason: i8, data: &[u8]) -> Vec<u8> {
+    let len_ng = (data.len() as u16 & 0x7FFF) | NG_FLAG;
+    let mut frame = Vec::with_capacity(RESPONSE_PREAMBLE_LEN + data.len() + POSTAMBLE_LEN);
+    frame.extend_from_slice(&RESPONSE_MAGIC.to_le_bytes());
+    frame.extend_from_slice(&len_ng.to_le_bytes());
+    frame.push(status as u8);
+    frame.push(reason as u8);
+    frame.extend_from_slice(&cmd.to_le_bytes());
+    frame.extend_from_slice(data);
+    let crc = crc16(&frame);
+    // High byte first, like the firmware's responses (see build_ng_frame).
+    frame.extend_from_slice(&crc.to_be_bytes());
+    frame
+}
+
+/// Take one request NG frame off the front of `buf`.
+///
+/// Returns `Ok(None)` while the frame is incomplete, and on success the
+/// command, the payload and the number of bytes the frame used.
+#[cfg(unix)]
+pub(crate) fn parse_ng_request(buf: &[u8]) -> Result<Option<(u16, Vec<u8>, usize)>, AppError> {
+    if buf.len() < COMMAND_PREAMBLE_LEN {
+        return Ok(None);
+    }
+    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if magic != REQUEST_MAGIC {
+        return Err(AppError::CommandFailed(format!(
+            "Invalid NG request magic: 0x{magic:08X}, expected 0x{REQUEST_MAGIC:08X}"
+        )));
+    }
+    let length = (u16::from_le_bytes([buf[4], buf[5]]) & 0x7FFF) as usize;
+    let cmd = u16::from_le_bytes([buf[6], buf[7]]);
+    let total = COMMAND_PREAMBLE_LEN + length + POSTAMBLE_LEN;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    let body_end = COMMAND_PREAMBLE_LEN + length;
+    // High byte first, as build_ng_frame writes it.
+    let crc = u16::from_be_bytes([buf[body_end], buf[body_end + 1]]);
+    if crc != crc16(&buf[..body_end]) {
+        return Err(AppError::CommandFailed("NG request CRC mismatch".into()));
+    }
+    Ok(Some((
+        cmd,
+        buf[COMMAND_PREAMBLE_LEN..body_end].to_vec(),
+        total,
+    )))
+}
+
 /// Read and validate a response NG frame from `port`.
 pub fn read_ng_response<R: Read + ?Sized>(port: &mut R) -> Result<NgResponse, AppError> {
     // Preamble.
@@ -271,7 +326,7 @@ pub async fn probe_device_capabilities(port: &str, baudrate: u32) -> Result<Prob
             .map_err(|e| {
                 AppError::CommandFailed(format!("Failed to open serial port {port_owned}: {e}"))
             })?;
-        // macOS/Linux: USB serial or a `tcp:` link, see `probe::transport`.
+        // macOS/Linux: USB serial, `tcp:` or `ble:`, see `probe::transport`.
         #[cfg(unix)]
         let mut port =
             transport::open_stream(port_owned.as_str(), baudrate, Duration::from_millis(2000))?;
@@ -356,7 +411,7 @@ pub async fn query_bwm_battery_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
             .map_err(|e| {
                 AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
             })?;
-        // macOS/Linux: USB serial or a `tcp:` link, see `probe::transport`.
+        // macOS/Linux: USB serial, `tcp:` or `ble:`, see `probe::transport`.
         #[cfg(unix)]
         let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(5000))?;
 
@@ -398,7 +453,7 @@ pub async fn query_cep_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>, 
             .map_err(|e| {
                 AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
             })?;
-        // macOS/Linux: USB serial or a `tcp:` link, see `probe::transport`.
+        // macOS/Linux: USB serial, `tcp:` or `ble:`, see `probe::transport`.
         #[cfg(unix)]
         let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(2000))?;
 
@@ -444,7 +499,7 @@ pub async fn send_rgb_command_raw(
             .map_err(|e| {
                 AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
             })?;
-        // macOS/Linux: USB serial or a `tcp:` link, see `probe::transport`.
+        // macOS/Linux: USB serial, `tcp:` or `ble:`, see `probe::transport`.
         #[cfg(unix)]
         let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(2000))?;
 
@@ -486,7 +541,7 @@ pub async fn query_factory_info_raw(port: &str, baudrate: u32) -> Result<Vec<u8>
             .map_err(|e| {
                 AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
             })?;
-        // macOS/Linux: USB serial or a `tcp:` link, see `probe::transport`.
+        // macOS/Linux: USB serial, `tcp:` or `ble:`, see `probe::transport`.
         #[cfg(unix)]
         let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(2000))?;
 
@@ -630,5 +685,173 @@ mod tests {
         let err = query_cep_status_raw(&port, 115200).await.err();
         assert!(err.expect("rejection").to_string().contains("rejected"));
         device.join().expect("device thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn built_responses_read_back_and_requests_parse_back() {
+        let wire = build_ng_response(CMD_CEP_STATUS, -3, 7, &[9, 8, 7]);
+        assert_eq!(wire, {
+            let mut expected = response_frame(CMD_CEP_STATUS, -3, &[9, 8, 7]);
+            expected[7] = 7;
+            let crc = crc16(&expected[..expected.len() - 2]);
+            let n = expected.len();
+            expected[n - 2..].copy_from_slice(&crc.to_be_bytes());
+            expected
+        });
+        let resp = read_ng_response(&mut std::io::Cursor::new(wire)).expect("valid frame");
+        assert_eq!(
+            (resp.status, resp.reason, resp.data),
+            (-3, 7, vec![9, 8, 7])
+        );
+
+        let request = build_ng_frame(CMD_PM5_RGB_SET_COLOR, &[1, 2, 3]);
+        assert_eq!(
+            parse_ng_request(&request).expect("valid"),
+            Some((CMD_PM5_RGB_SET_COLOR, vec![1, 2, 3], request.len()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_parsing_waits_for_the_whole_frame_and_rejects_damage() {
+        let request = build_ng_frame(CMD_PING, &[1, 2, 3, 4]);
+        for cut in 0..request.len() {
+            assert_eq!(
+                parse_ng_request(&request[..cut]).expect("partial"),
+                None,
+                "{cut}"
+            );
+        }
+        let mut two = request.clone();
+        two.extend_from_slice(&build_ng_frame(CMD_CAPABILITIES, &[]));
+        let (cmd, _, used) = parse_ng_request(&two).expect("valid").expect("frame");
+        assert_eq!((cmd, used), (CMD_PING, request.len()));
+
+        let mut bad_magic = request.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(parse_ng_request(&bad_magic).is_err());
+        let mut bad_crc = request.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0x55;
+        assert!(parse_ng_request(&bad_crc).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ble_ports_share_one_serial_lock() {
+        let a = port_serial_lock("ble:Proxmark5");
+        let b = port_serial_lock("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33");
+        let usb = port_serial_lock("COM3");
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &usb));
+    }
+
+    /// End to end through a stand-in `proxmark3` (a shell script next to the
+    /// test binary, where the GUI looks first): the query on a `ble:` port
+    /// must spawn it with `-p ble:...`, the relay script and the frame as
+    /// hex, and decode the reply it prints. No Bluetooth involved.
+    #[cfg(unix)]
+    #[tokio::test]
+    // The std guard serialises the tests that share the BLE session state.
+    #[allow(clippy::await_holding_lock)]
+    async fn ng_query_on_a_ble_port_goes_through_the_client() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = transport::BLE_STATE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let work = std::env::temp_dir().join(format!("phos5gui-ble-test-{}", std::process::id()));
+        std::fs::create_dir_all(&work).expect("work dir");
+        let record = work.join("args.txt");
+        let exe_dir = std::env::current_exe()
+            .expect("exe")
+            .parent()
+            .expect("dir")
+            .to_path_buf();
+        let fake = exe_dir.join("proxmark3");
+        assert!(!fake.exists(), "a real client sits next to the test binary");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$@\" > '{}'\necho '[=] banner'\necho 'PM5NG 389 0 0 0708'\n",
+                record.display()
+            ),
+        )
+        .expect("fake client");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::env::set_var("PHOSPHOR_DUMPS_DIR", &work);
+        let result = query_cep_status_raw("ble:Proxmark5", 115200).await;
+        std::env::remove_var("PHOSPHOR_DUMPS_DIR");
+        let _ = std::fs::remove_file(&fake);
+        let seen = std::fs::read_to_string(&record).unwrap_or_default();
+        let script = std::fs::read_to_string(work.join("phos5gui-ng.lua")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&work);
+        assert_eq!(result.expect("query"), vec![7, 8]);
+        assert_eq!(
+            seen.trim(),
+            "-p ble:Proxmark5 -f -l phos5gui-ng.lua -- 389 - 6000"
+        );
+        assert!(script.contains("core.SendCommandNG"));
+    }
+
+    /// With a persistent BLE session running, the same query must go through
+    /// that session as a `script run` line: one client process in total, and
+    /// no second client next to it. Stand-in client as above; it prints the
+    /// prompt, records every spawn and every line it is given, and answers a
+    /// `script run` line like the relay script would.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    // The std guard serialises the tests that share the BLE session state.
+    #[allow(clippy::await_holding_lock)]
+    async fn ng_query_goes_through_the_running_ble_session() {
+        use crate::pm3::connection::ManagedPm5Session;
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = transport::BLE_STATE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let work =
+            std::env::temp_dir().join(format!("phos5gui-ble-session-{}", std::process::id()));
+        std::fs::create_dir_all(&work).expect("work dir");
+        let spawns = work.join("spawns.txt");
+        let lines = work.join("lines.txt");
+        let exe_dir = std::env::current_exe()
+            .expect("exe")
+            .parent()
+            .expect("dir")
+            .to_path_buf();
+        let fake = exe_dir.join("proxmark3");
+        assert!(!fake.exists(), "a real client sits next to the test binary");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{spawns}'\nprintf 'pm3 --> '\nwhile read line; do\n  echo \"$line\" >> '{lines}'\n  case \"$line\" in\n    'script run phos5gui-ng.lua '*) echo '[+] executing'; echo 'PM5NG 389 0 0 0708';;\n  esac\n  printf 'pm3 --> '\ndone\n",
+                spawns = spawns.display(),
+                lines = lines.display()
+            ),
+        )
+        .expect("fake client");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::env::set_var("PHOSPHOR_DUMPS_DIR", &work);
+
+        let session = ManagedPm5Session::new();
+        let started = session.start("ble:Proxmark5").await;
+        let during = if started.is_ok() {
+            Some(query_cep_status_raw("ble:Proxmark5", 115200).await)
+        } else {
+            None
+        };
+        session.stop().await;
+        let registered_after_stop = crate::probe::client_ng::session_sender().is_some();
+        std::env::remove_var("PHOSPHOR_DUMPS_DIR");
+        let _ = std::fs::remove_file(&fake);
+        let spawned = std::fs::read_to_string(&spawns).unwrap_or_default();
+        let sent = std::fs::read_to_string(&lines).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&work);
+
+        started.expect("session start");
+        assert_eq!(during.expect("started").expect("query"), vec![7, 8]);
+        assert_eq!(spawned.lines().count(), 1, "one client only: {spawned}");
+        assert_eq!(sent.trim(), "script run phos5gui-ng.lua 389 - 6000");
+        assert!(!registered_after_stop, "stop must clear the session relay");
     }
 }

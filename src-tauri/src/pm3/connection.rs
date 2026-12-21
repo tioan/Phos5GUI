@@ -99,6 +99,10 @@ async fn acquire_port_lock(
     port: &str,
     wait: Duration,
 ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+    // A persistent session that holds the BLE link leaves no room for a second
+    // client: the BWM serves one at a time.
+    #[cfg(unix)]
+    transport::require_ble_link_free(port)?;
     let lock = port_serial_lock(port);
     match timeout(wait, lock.lock_owned()).await {
         Ok(guard) => Ok(guard),
@@ -183,7 +187,7 @@ static PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("bad port regex")
 });
 /// macOS/Linux: the same USB serial names plus the wireless ports of
-/// `probe::transport` (`tcp:<host>:<port>`), under the same name so that
+/// `probe::transport` (`tcp:<host>:<port>`, `ble:<name>`), under the same name so that
 /// every check below reads as on Windows.
 #[cfg(unix)]
 static PORT_RE: transport::PortPattern = transport::PortPattern;
@@ -1038,6 +1042,12 @@ fn resolve_pm3_binary() -> Option<PathBuf> {
     None
 }
 
+/// `resolve_pm3_binary` for the BLE relay clients (`probe::client_ng`).
+#[cfg(unix)]
+pub(crate) fn pm3_binary() -> Option<PathBuf> {
+    resolve_pm3_binary()
+}
+
 impl Pm5Session {
     /// Read from the client until it prints the `pm3 -->` prompt (or `wait`
     /// elapses). Appends everything read to `self.buffer`.
@@ -1091,6 +1101,17 @@ pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError
     let program = resolve_pm3_binary().unwrap_or_else(|| PathBuf::from(exe_name));
 
     let mut cmd = tokio::process::Command::new(&program);
+    #[cfg(unix)]
+    if transport::is_ble_port(port) {
+        // The GUI's own NG queries run through this session as
+        // `script run phos5gui-ng.lua ...`. The client finds a script by bare
+        // file name in its working directory, so that is the dumps directory
+        // holding the script, like for the one-shot clients.
+        let dir = crate::probe::client_ng::ensure_script().map_err(|e| {
+            AppError::CommandFailed(format!("Cannot write the NG relay script: {e}"))
+        })?;
+        cmd.current_dir(dir);
+    }
     cmd.arg(port)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1180,7 +1201,11 @@ pub async fn send_interactive_command(
 /// spawning (so it cannot race a direct serial query or another spawn), and
 /// `send` serialises commands through the inner async mutex.
 pub struct ManagedPm5Session {
+    #[cfg(not(unix))]
     session: tokio::sync::Mutex<Option<Pm5Session>>,
+    /// Shared with the BLE relay (`SessionRelay`) on macOS/Linux.
+    #[cfg(unix)]
+    session: Arc<tokio::sync::Mutex<Option<Pm5Session>>>,
     /// The port the session's client has open. The port lock is only held
     /// while spawning, so while a session runs the lock is free although the
     /// client owns the port; direct NG writers (the card blink) check this
@@ -1188,10 +1213,70 @@ pub struct ManagedPm5Session {
     active_port: Mutex<Option<String>>,
 }
 
+/// Longest an NG query waits for the session: a command that is running
+/// (`PM3_COMMAND_TIMEOUT`) plus its own, with some room.
+#[cfg(unix)]
+const SESSION_RELAY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Lets the GUI's own NG queries run through the persistent session, see
+/// `probe::client_ng`. Queries come from blocking threads, the session lives
+/// on the async runtime: the line is run there and the answer handed back.
+#[cfg(unix)]
+struct SessionRelay {
+    runtime: tokio::runtime::Handle,
+    session: Arc<tokio::sync::Mutex<Option<Pm5Session>>>,
+}
+
+#[cfg(unix)]
+impl crate::probe::client_ng::SessionSender for SessionRelay {
+    fn send(&self, line: &str) -> Result<String, AppError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = self.session.clone();
+        let line = line.to_string();
+        self.runtime.spawn(async move {
+            let _ = tx.send(send_to_session(&session, &line).await);
+        });
+        rx.recv_timeout(SESSION_RELAY_TIMEOUT).map_err(|_| {
+            AppError::Timeout("The PM5 session did not answer the NG query in time".into())
+        })?
+    }
+}
+
+/// Give the BLE link back: no session holds it any more, so one-shot clients
+/// may connect and NG queries no longer go through a session.
+#[cfg(unix)]
+fn release_ble_link() {
+    transport::set_ble_session_active(false);
+    crate::probe::client_ng::set_session_sender(None);
+}
+
+/// Run one line in the session of a BLE link. A client that died takes its
+/// BLE link with it: the session is forgotten then, or the dead one would
+/// keep every other client out.
+#[cfg(unix)]
+async fn send_to_session(
+    session: &tokio::sync::Mutex<Option<Pm5Session>>,
+    cmd: &str,
+) -> Result<String, AppError> {
+    let mut guard = session.lock().await;
+    let active = guard
+        .as_mut()
+        .ok_or_else(|| AppError::CommandFailed("No active PM5 session. Start one first.".into()))?;
+    let result = send_interactive_command(active, cmd).await;
+    if result.is_err() && matches!(active.child.try_wait(), Ok(Some(_))) {
+        guard.take();
+        release_ble_link();
+    }
+    result
+}
+
 impl ManagedPm5Session {
     pub fn new() -> Self {
         Self {
+            #[cfg(not(unix))]
             session: tokio::sync::Mutex::new(None),
+            #[cfg(unix)]
+            session: Arc::new(tokio::sync::Mutex::new(None)),
             active_port: Mutex::new(None),
         }
     }
@@ -1208,8 +1293,26 @@ impl ManagedPm5Session {
         *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = port.map(str::to_string);
     }
 
+    /// Whether the session's client holds a BLE link.
+    #[cfg(unix)]
+    fn is_active_on_ble(&self) -> bool {
+        let active = self.active_port.lock().unwrap_or_else(|e| e.into_inner());
+        active.as_deref().is_some_and(transport::is_ble_port)
+    }
+
     /// Start (or replace) the interactive session for `port`.
     pub async fn start(&self, port: &str) -> Result<(), AppError> {
+        #[cfg(unix)]
+        if transport::is_ble_port(port) {
+            // The BWM takes one BLE client at a time: the old session has to
+            // let go of the link before the new client can connect, so it
+            // cannot be replaced after the spawn like on USB.
+            if let Some(old) = self.session.lock().await.take() {
+                old.stop().await;
+            }
+            self.set_active_port(None);
+            release_ble_link();
+        }
         let _port_guard = acquire_port_lock(port, PM3_COMMAND_TIMEOUT).await?;
         let session = start_persistent_session(port).await?;
         let mut guard = self.session.lock().await;
@@ -1217,12 +1320,31 @@ impl ManagedPm5Session {
             old.stop().await;
         }
         *guard = Some(session);
+        #[cfg(unix)]
+        if transport::is_ble_port(port) {
+            // From here on the session owns the BLE link: one-shot clients
+            // are refused and the GUI's NG queries go through the session,
+            // until `stop`.
+            transport::set_ble_session_active(true);
+            crate::probe::client_ng::set_session_sender(Some(Arc::new(SessionRelay {
+                runtime: tokio::runtime::Handle::current(),
+                session: self.session.clone(),
+            })));
+        } else {
+            release_ble_link();
+        }
         self.set_active_port(Some(port));
         Ok(())
     }
 
     /// Send a command to the active session.
     pub async fn send(&self, cmd: &str) -> Result<String, AppError> {
+        // macOS/Linux, BLE: a client that died is forgotten and gives the
+        // link back, see `send_to_session`.
+        #[cfg(unix)]
+        if self.is_active_on_ble() {
+            return send_to_session(&self.session, cmd).await;
+        }
         let mut guard = self.session.lock().await;
         let session = guard.as_mut().ok_or_else(|| {
             AppError::CommandFailed("No active PM5 session. Start one first.".into())
@@ -1235,6 +1357,8 @@ impl ManagedPm5Session {
         if let Some(session) = self.session.lock().await.take() {
             session.stop().await;
         }
+        #[cfg(unix)]
+        release_ble_link();
         self.set_active_port(None);
     }
 }
@@ -1941,20 +2065,30 @@ fn build_port_candidates() -> Vec<String> {
         }
     }
 
+    // macOS/Linux: serialport lists every tty on the machine (on macOS e.g.
+    // /dev/cu.Bluetooth-Incoming-Port, whose open blocks for seconds). Only
+    // USB serial ports can be a PM3, so probe only those. A listing that held
+    // only other ports gets no guessed names either: a Mac without a PM5 on
+    // USB always lists the Bluetooth port, and probing guessed names there
+    // costs time for nothing.
+    #[cfg(unix)]
+    if !scored.is_empty() {
+        scored = only_probeable_ports(scored);
+        if scored.is_empty() {
+            return prefer_cli_ports(&cli_ports(), ordered(wireless_candidates()));
+        }
+    }
+
     // If serialport couldn't list ports (or returned none), fall back to static list
     if scored.is_empty() {
         scored = build_fallback_candidates();
     }
 
-    // macOS/Linux: network devices cannot be enumerated. The `tcp:` ports
+    // macOS/Linux: network and BLE devices cannot be enumerated. The ports
     // named in PHOSPHOR_TCP_PORTS or the tcp-ports file are tried after the
-    // USB ports: USB is faster and needs no name lookup.
+    // USB ports (USB is faster and needs no name lookup), `ble:` ones last.
     #[cfg(unix)]
-    scored.extend(
-        transport::configured_tcp_ports()
-            .into_iter()
-            .map(|port| (TCP_CANDIDATE_SCORE, port)),
-    );
+    scored.extend(wireless_candidates());
 
     // Sort by score descending (highest score first)
     scored.sort_by(|a, b| b.0.cmp(&a.0));
@@ -2045,15 +2179,61 @@ pub(crate) fn is_usb_serial_port(port: &str) -> bool {
     PORT_RE.is_match(port)
 }
 
-/// Score of a `tcp:` candidate: below every serial port (they start at 10).
-/// USB is faster and needs no name lookup, so a network port is only tried
-/// when no serial port answered. The sort is stable: equal scores keep their
-/// listing order.
+/// Score of a `tcp:` candidate: below every serial port (they start at 10),
+/// above `ble:`. USB is faster and needs no name lookup, so a network port is
+/// only tried when no serial port answered. The sort is stable: equal scores
+/// keep their listing order.
 #[cfg(unix)]
 const TCP_CANDIDATE_SCORE: u32 = 8;
+/// Score of a `ble:` candidate: below `tcp:` and every serial port.
+/// A BLE probe means a scan and a connect, seconds long, and nothing else can
+/// use the link meanwhile, so it only comes after the cheap candidates.
+#[cfg(unix)]
+const BLE_CANDIDATE_SCORE: u32 = 5;
 // The lowest serial score is 10 (the base of `score_port`).
 #[cfg(unix)]
-const _: () = assert!(TCP_CANDIDATE_SCORE < 10);
+const _: () = assert!(BLE_CANDIDATE_SCORE < TCP_CANDIDATE_SCORE && TCP_CANDIDATE_SCORE < 10);
+
+/// Detection order of a configured wireless port.
+#[cfg(unix)]
+fn wireless_candidate_score(port: &str) -> u32 {
+    if transport::is_ble_port(port) {
+        BLE_CANDIDATE_SCORE
+    } else {
+        TCP_CANDIDATE_SCORE
+    }
+}
+
+/// The configured wireless ports with their detection scores.
+#[cfg(unix)]
+fn wireless_candidates() -> Vec<(u32, String)> {
+    scored_wireless(transport::configured_tcp_ports())
+}
+
+#[cfg(unix)]
+fn scored_wireless(ports: Vec<String>) -> Vec<(u32, String)> {
+    ports
+        .into_iter()
+        .map(|port| (wireless_candidate_score(&port), port))
+        .collect()
+}
+
+/// The ports by score, highest first; the sort is stable.
+#[cfg(unix)]
+fn ordered(mut scored: Vec<(u32, String)>) -> Vec<String> {
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, port)| port).collect()
+}
+
+/// Drop enumerated serial ports that can never be a PM3 (USB serial names
+/// only), so detection does not spend its timeout on them.
+#[cfg(unix)]
+fn only_probeable_ports(scored: Vec<(u32, String)>) -> Vec<(u32, String)> {
+    scored
+        .into_iter()
+        .filter(|(_, port)| is_usb_serial_port(port))
+        .collect()
+}
 
 /// Probe timeout for `port` during device detection: `DETECT_TIMEOUT`,
 /// stretched for network links.
@@ -2490,6 +2670,141 @@ mod tests {
         session.set_active_port(Some("tcp:PM5.local:18888"));
         assert!(session.is_active_on("tcp:pm5.LOCAL:18888"));
         assert!(!session.is_active_on("/dev/ttyACM0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn port_check_takes_ble_names_and_uuids_only_in_the_known_spelling() {
+        use super::PORT_RE;
+        assert!(PORT_RE.is_match("ble:Proxmark5"));
+        assert!(PORT_RE.is_match("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33"));
+        assert!(PORT_RE.is_match("COM3"));
+        for bad in [
+            "ble:",
+            "BLE:Proxmark5",
+            "ble:-Proxmark5",
+            "ble:Prox mark",
+            "ble:a;ls",
+            "ble:a\nb",
+        ] {
+            assert!(!PORT_RE.is_match(bad), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detection_skips_ports_that_cannot_be_a_pm3_but_keeps_usb_serial_ports() {
+        use super::only_probeable_ports;
+        let listed = [
+            "/dev/cu.Bluetooth-Incoming-Port",
+            "/dev/tty.Bluetooth-Incoming-Port",
+            "/dev/cu.debug-console",
+            "/dev/cu.usbmodemiceman1",
+            "/dev/tty.usbmodem14101",
+            "/dev/ttyACM0",
+            "/dev/ttyUSB1",
+            "COM3",
+        ]
+        .map(|p| (10, p.to_string()));
+        let kept: Vec<String> = only_probeable_ports(listed.to_vec())
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "/dev/cu.usbmodemiceman1",
+                "/dev/tty.usbmodem14101",
+                "/dev/ttyACM0",
+                "/dev/ttyUSB1",
+                "COM3"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usb_is_probed_before_tcp_and_ble_and_tcp_alone_still_works() {
+        use super::{ordered, scored_wireless, wireless_candidate_score};
+        assert!(
+            wireless_candidate_score("ble:Proxmark5")
+                < wireless_candidate_score("tcp:pm5.local:18888")
+        );
+        let wireless = vec![
+            "ble:Proxmark5".to_string(),
+            "tcp:Proxmark5.local:18888".to_string(),
+        ];
+        // USB and Wi-Fi both present: the USB ports first, whatever their score.
+        let mut both = vec![
+            (10, "/dev/cu.usbmodem1101".to_string()),
+            (90, "/dev/ttyACM0".to_string()),
+        ];
+        both.extend(scored_wireless(wireless.clone()));
+        assert_eq!(
+            ordered(both),
+            [
+                "/dev/ttyACM0",
+                "/dev/cu.usbmodem1101",
+                "tcp:Proxmark5.local:18888",
+                "ble:Proxmark5"
+            ]
+        );
+        // USB unplugged: the network ports remain, tcp before ble.
+        assert_eq!(
+            ordered(scored_wireless(wireless)),
+            ["tcp:Proxmark5.local:18888", "ble:Proxmark5"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    // The std guard serialises the tests that share the BLE session state.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_ble_session_keeps_other_clients_off_the_link_but_not_usb() {
+        use super::acquire_port_lock;
+        use crate::probe::transport;
+        use std::time::Duration;
+        let _serial = transport::BLE_STATE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        transport::set_ble_session_active(true);
+        let ble = acquire_port_lock("ble:Proxmark5", Duration::from_millis(50)).await;
+        let usb = acquire_port_lock("/dev/ttyACM0", Duration::from_millis(50)).await;
+        transport::set_ble_session_active(false);
+        assert!(ble
+            .expect_err("ble must be refused")
+            .to_string()
+            .contains("one BLE client at a time"));
+        assert!(usb.is_ok());
+        assert!(
+            acquire_port_lock("ble:Proxmark5", Duration::from_millis(50))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    // The std guard serialises the tests that share the BLE session state.
+    #[allow(clippy::await_holding_lock)]
+    async fn spawns_on_the_ble_link_wait_for_each_other() {
+        use super::acquire_port_lock;
+        use crate::probe::transport;
+        use std::time::Duration;
+        let _serial = transport::BLE_STATE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A name and a UUID can be the same device, so they share one lock.
+        let first = acquire_port_lock("ble:Proxmark5", Duration::from_millis(50))
+            .await
+            .expect("first client");
+        let second = acquire_port_lock(
+            "ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33",
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(second.is_err(), "second BLE client must wait or fail");
+        drop(first);
     }
 
     #[cfg(unix)]

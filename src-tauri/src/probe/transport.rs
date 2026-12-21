@@ -1,10 +1,15 @@
-//! Transport selection for direct NG access: USB serial or `tcp:<host>:<port>`.
+//! Transport selection for direct NG access: USB serial, `tcp:<host>:<port>`
+//! or `ble:<name|UUID>`.
 //!
 //! The PM5 BWM serves the same NG protocol over Wi-Fi (TCP, default port 18888)
 //! that it speaks over USB-CDC, and the `proxmark3` client takes
 //! `-p tcp:<host>:<port>` for it. This module is the single place that decides
 //! what a port string means, so the client spawns in `pm3::connection` and the
 //! direct NG queries in `probe::ng_protocol` cannot disagree about it.
+//!
+//! `ble:` ports are opened by the `proxmark3` client only (CoreBluetooth on
+//! macOS, BlueZ on Linux). The GUI has no BLE stack of its own, so a direct NG
+//! query on such a port is relayed through a client process, see `client_ng`.
 //!
 //! macOS and Linux only (`#[cfg(unix)]` in `probe/mod.rs`): the Windows build
 //! has no wireless ports and keeps the USB-only code paths unchanged.
@@ -13,12 +18,14 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use regex::Regex;
 
 use crate::error::AppError;
+use crate::probe::client_ng;
 
 /// USB serial port names the GUI accepts: COM1-COM256+ (Windows),
 /// /dev/ttyACM0-99 and /dev/ttyUSB0-99 (Linux), /dev/tty.usbmodem* and
@@ -34,14 +41,29 @@ static SERIAL_PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Prefix of a network port, the same spelling the `proxmark3` client uses.
 const TCP_PREFIX: &str = "tcp:";
 
+/// Prefix of a BLE port, the same spelling the `proxmark3` client uses
+/// (`-p ble:Proxmark5`, or the peripheral UUID on macOS).
+const BLE_PREFIX: &str = "ble:";
+
+/// Longest BLE name or UUID accepted. A UUID is 36 characters; BLE names
+/// (advertising data) are at most 29 bytes.
+const BLE_TARGET_MAX_LEN: usize = 64;
+
+/// Lock key shared by every `ble:` port. The BWM takes one BLE client at a
+/// time, and a name and a UUID can refer to the same device, so the GUI treats
+/// the whole BLE side as a single link instead of trying to tell them apart.
+const BLE_LOCK_KEY: &str = "ble:";
+
 /// Network links (Wi-Fi, a BLE bridge) are slower and jittery compared to USB,
 /// and a BWM that wakes from sleep needs a moment to answer. Every timeout
 /// that was tuned for USB is multiplied by this on a `tcp:` port.
 const NETWORK_TIMEOUT_FACTOR: u32 = 3;
 
-/// Environment variable listing `tcp:` ports to try during device detection,
-/// separated by commas or whitespace. Network devices cannot be enumerated
-/// like serial ports, so detection needs to be told where to look.
+/// Environment variable listing `tcp:` and `ble:` ports to try during device
+/// detection, separated by commas or whitespace. Network and BLE devices
+/// cannot be enumerated like serial ports, and scanning for BLE on every
+/// detection would trigger the system's Bluetooth prompt and slow the scan
+/// down, so detection needs to be told where to look.
 pub const TCP_PORTS_ENV: &str = "PHOSPHOR_TCP_PORTS";
 
 /// Config file with the same list, relative to the config directory. An app
@@ -67,6 +89,8 @@ pub enum PortKind {
     Serial,
     /// A network endpoint reached through `tcp:<host>:<port>`.
     Tcp { host: String, port: u16 },
+    /// A BLE device reached through `ble:<name|UUID>`, by the client only.
+    Ble { target: String },
 }
 
 /// Parse `tcp:<host>:<port>` into host and port.
@@ -91,6 +115,27 @@ pub fn parse_tcp_port(port: &str) -> Option<(String, u16)> {
     Some((host.to_string(), number))
 }
 
+/// Parse `ble:<name|UUID>` into the device name or UUID.
+///
+/// The target ends up in the argv of a spawned `proxmark3` and in the `-p`
+/// option, so it is limited to letters, digits, `.`, `_` and `-` (this covers
+/// the default name `Proxmark5` and UUIDs). A leading `-` would be read as an
+/// option by the client and is refused, like a leading `.` or `_`.
+pub fn parse_ble_port(port: &str) -> Option<String> {
+    let target = port.strip_prefix(BLE_PREFIX)?;
+    if target.is_empty() || target.len() > BLE_TARGET_MAX_LEN {
+        return None;
+    }
+    let first_ok = target
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let all_ok = target
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    (first_ok && all_ok).then(|| target.to_string())
+}
+
 fn is_valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
@@ -112,11 +157,14 @@ pub fn classify_port(port: &str) -> Option<PortKind> {
     if SERIAL_PORT_RE.is_match(port) {
         return Some(PortKind::Serial);
     }
-    parse_tcp_port(port).map(|(host, port)| PortKind::Tcp { host, port })
+    if let Some((host, port)) = parse_tcp_port(port) {
+        return Some(PortKind::Tcp { host, port });
+    }
+    parse_ble_port(port).map(|target| PortKind::Ble { target })
 }
 
 /// The port check of `pm3::connection` (`PORT_RE.is_match`) on macOS and
-/// Linux: the USB serial names plus `tcp:` ports, see `is_valid_port`.
+/// Linux: the USB serial names plus the wireless ports, see `is_valid_port`.
 pub struct PortPattern;
 
 impl PortPattern {
@@ -135,11 +183,6 @@ pub fn is_network_port(port: &str) -> bool {
     matches!(classify_port(port), Some(PortKind::Tcp { .. }))
 }
 
-/// Whether `port` is a wireless link, not USB.
-pub fn is_wireless_port(port: &str) -> bool {
-    is_network_port(port)
-}
-
 /// Whether reaching a `tcp:` port needs a name lookup first (its host is not
 /// an IPv4 literal). False for USB ports.
 pub fn needs_name_resolution(port: &str) -> bool {
@@ -149,13 +192,23 @@ pub fn needs_name_resolution(port: &str) -> bool {
     }
 }
 
+/// Whether `port` is a BLE device.
+pub fn is_ble_port(port: &str) -> bool {
+    matches!(classify_port(port), Some(PortKind::Ble { .. }))
+}
+
+/// Whether `port` is any wireless link (Wi-Fi or BLE), as opposed to USB.
+pub fn is_wireless_port(port: &str) -> bool {
+    is_network_port(port) || is_ble_port(port)
+}
+
 /// Refuse operations that must only run over USB.
 ///
 /// A flash that loses its link halfway leaves the device without a working
 /// bootloader path, and a wireless link can drop at any time. Bootrom,
 /// fullimage and FPGA writes therefore stay on USB.
 pub fn require_usb_for_flashing(port: &str, what: &str) -> Result<(), AppError> {
-    if is_network_port(port) {
+    if is_wireless_port(port) {
         return Err(AppError::CommandFailed(format!(
             "{what} is only allowed over USB, not over {port}. Connect the Proxmark5 with a USB cable."
         )));
@@ -165,7 +218,11 @@ pub fn require_usb_for_flashing(port: &str, what: &str) -> Result<(), AppError> 
 
 /// Key of the per-port lock. Host names are case-insensitive, so `tcp:PM5.local:18888`
 /// and `tcp:pm5.local:18888` must share one lock: the BWM serves one client at a time.
+/// Every `ble:` port maps to the same key, see `BLE_LOCK_KEY`.
 pub fn lock_key(port: &str) -> String {
+    if is_ble_port(port) {
+        return BLE_LOCK_KEY.to_string();
+    }
     match parse_tcp_port(port) {
         Some((host, number)) => format!("{TCP_PREFIX}{}:{number}", host.to_ascii_lowercase()),
         None => port.to_string(),
@@ -174,23 +231,29 @@ pub fn lock_key(port: &str) -> String {
 
 /// Scale a USB-tuned timeout for the link behind `port`.
 pub fn scale_timeout(port: &str, base: Duration) -> Duration {
-    if is_network_port(port) {
+    if is_wireless_port(port) {
         base * NETWORK_TIMEOUT_FACTOR
     } else {
         base
     }
 }
 
-/// Extract the valid `tcp:` ports from a separator-delimited list.
-/// Invalid entries are dropped, and duplicates (by lock key) kept once.
-pub fn parse_tcp_port_list(list: &str) -> Vec<String> {
+/// Extract the valid `tcp:` and `ble:` ports from a separator-delimited list.
+/// Invalid entries are dropped, and duplicates kept once. `ble:` entries are
+/// compared as written (a name and a UUID cannot be told apart here), `tcp:`
+/// entries by lock key.
+pub fn parse_wireless_port_list(list: &str) -> Vec<String> {
     let mut seen = Vec::new();
     let mut out = Vec::new();
     for entry in list.split(|c: char| c == ',' || c.is_whitespace()) {
-        if entry.is_empty() || parse_tcp_port(entry).is_none() {
+        if entry.is_empty() || !(parse_tcp_port(entry).is_some() || is_ble_port(entry)) {
             continue;
         }
-        let key = lock_key(entry);
+        let key = if is_ble_port(entry) {
+            entry.to_ascii_lowercase()
+        } else {
+            lock_key(entry)
+        };
         if !seen.contains(&key) {
             seen.push(key);
             out.push(entry.to_string());
@@ -235,11 +298,11 @@ pub fn merge_tcp_port_sources(env: Option<&str>, file: Option<&str>) -> Vec<Stri
     if let Some(file) = file {
         all.push_str(&strip_comments(file));
     }
-    parse_tcp_port_list(&all)
+    parse_wireless_port_list(&all)
 }
 
-/// `tcp:` ports configured through `PHOSPHOR_TCP_PORTS` and the `tcp-ports`
-/// file, for the port picker. A missing or unreadable file is not an error.
+/// `tcp:` and `ble:` ports configured through `PHOSPHOR_TCP_PORTS` and the
+/// `tcp-ports` file, for the port picker. A missing or unreadable file is not an error.
 pub fn configured_tcp_ports() -> Vec<String> {
     let env = std::env::var(TCP_PORTS_ENV).ok();
     let file = tcp_ports_file_path(
@@ -321,13 +384,42 @@ fn forget_resolution(host: &str, port: u16) {
     }
 }
 
+/// Whether a persistent client session currently holds the BLE link.
+///
+/// The BWM takes one BLE client at a time. While the interactive session is
+/// connected, a second client (a one-shot spawn or a one-shot relay) could
+/// only fail or steal the link, so it is refused instead. NG queries do not
+/// need a second client then: they go through the session.
+static BLE_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Record that a persistent client session holds (or released) the BLE link.
+pub fn set_ble_session_active(active: bool) {
+    BLE_SESSION_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+/// Refuse a second client process while the persistent session holds the link.
+/// Other ports are never affected.
+pub fn require_ble_link_free(port: &str) -> Result<(), AppError> {
+    if is_ble_port(port) && BLE_SESSION_ACTIVE.load(Ordering::SeqCst) {
+        return Err(AppError::CommandFailed(
+            "The PM5 session is using the BLE link, and the BWM takes one BLE client at a time. Stop the session first.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Serializes tests that read or set `BLE_SESSION_ACTIVE`.
+#[cfg(test)]
+pub(crate) static BLE_STATE_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A byte stream carrying NG frames, independent of what is behind it.
 pub trait NgStream: Read + Write + Send {}
 
 impl<T: Read + Write + Send + ?Sized> NgStream for T {}
 
 /// Open the link behind `port`. `timeout` is the USB timeout; it is scaled for
-/// network links. `baudrate` only applies to serial ports.
+/// network links. `baudrate` only applies to serial ports. A `ble:` port gets a
+/// stream that relays each frame through a `proxmark3` client process.
 ///
 /// The caller holds the per-port lock (`ng_protocol::port_serial_lock`), as
 /// before: this function only opens the link.
@@ -359,6 +451,14 @@ pub fn open_stream(
             // NG frames are small request/response pairs; Nagle would delay them.
             stream.set_nodelay(true).map_err(|e| fail(&e))?;
             Ok(Box::new(stream))
+        }
+        Some(PortKind::Ble { .. }) => {
+            // No session check here: with a session running, the relay goes
+            // through it, see `client_ng`.
+            Ok(Box::new(client_ng::ClientNgStream::open(
+                port,
+                timeout * NETWORK_TIMEOUT_FACTOR,
+            )?))
         }
         _ => {
             let serial = serialport::new(port, baudrate)
@@ -452,6 +552,110 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ble_names_and_uuids() {
+        assert_eq!(
+            classify_port("ble:Proxmark5"),
+            Some(PortKind::Ble {
+                target: "Proxmark5".into()
+            })
+        );
+        assert_eq!(
+            parse_ble_port("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33"),
+            Some("6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33".into())
+        );
+        assert!(is_ble_port("ble:pm5_bwm.1"));
+        assert!(!is_ble_port("tcp:pm5.local:18888"));
+        assert!(!is_ble_port("COM3"));
+    }
+
+    #[test]
+    fn rejects_malformed_ble_ports() {
+        let too_long = format!("ble:{}", "a".repeat(BLE_TARGET_MAX_LEN + 1));
+        for p in [
+            "ble:",
+            "BLE:Proxmark5",
+            "ble:-Proxmark5",
+            ".ble:Proxmark5",
+            "ble:.hidden",
+            "ble:_x",
+            "ble:Prox mark5",
+            "ble:Proxmark5;ls",
+            "ble:Proxmark5 -f",
+            "ble:Proxmark5\n",
+            "ble:Prox$mark",
+            "ble:Prox/mark",
+            "ble:Proxmärk",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_port(p), "{p:?} must be rejected");
+        }
+        let longest = format!("ble:{}", "a".repeat(BLE_TARGET_MAX_LEN));
+        assert!(is_valid_port(&longest));
+    }
+
+    #[test]
+    fn flashing_is_refused_over_ble() {
+        for port in ["ble:Proxmark5", "ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33"] {
+            let err = require_usb_for_flashing(port, "Firmware flashing")
+                .expect_err("ble must be refused");
+            assert!(err.to_string().contains("only allowed over USB"), "{port}");
+        }
+    }
+
+    #[test]
+    fn ble_links_get_longer_timeouts() {
+        let base = Duration::from_millis(2000);
+        assert_eq!(scale_timeout("ble:Proxmark5", base), base * 3);
+    }
+
+    #[test]
+    fn every_ble_port_shares_one_lock() {
+        // The BWM takes one BLE client at a time, and a name and a UUID can be
+        // the same device: they must queue behind each other.
+        assert_eq!(
+            lock_key("ble:Proxmark5"),
+            lock_key("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33")
+        );
+        assert_ne!(lock_key("ble:Proxmark5"), lock_key("COM3"));
+        assert_ne!(lock_key("ble:Proxmark5"), lock_key("tcp:pm5.local:18888"));
+    }
+
+    #[test]
+    fn ble_ports_are_not_network_ports() {
+        // `is_network_port` gates the TCP reachability check; a BLE port has
+        // no socket to probe and must pass that gate untouched.
+        assert!(!is_network_port("ble:Proxmark5"));
+        assert!(is_wireless_port("ble:Proxmark5"));
+        assert!(is_wireless_port("tcp:pm5.local:18888"));
+        assert!(!is_wireless_port("/dev/ttyACM0"));
+        assert!(is_reachable("ble:Proxmark5", Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn wireless_port_list_keeps_tcp_and_ble_once_each() {
+        let got = parse_wireless_port_list(
+            "ble:Proxmark5, tcp:a.local:18888 BLE:nope ble:proxmark5 ble:-x tcp:A.local:18888",
+        );
+        assert_eq!(got, vec!["ble:Proxmark5", "tcp:a.local:18888"]);
+    }
+
+    #[test]
+    fn a_session_keeps_one_shot_clients_off_the_ble_link_but_not_ng_streams() {
+        let _serial = BLE_STATE_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_ble_session_active(true);
+        let refused = require_ble_link_free("ble:Proxmark5");
+        // A stream is only a handle: its queries go through the session.
+        let opened = open_stream("ble:Proxmark5", 115200, Duration::from_millis(100));
+        set_ble_session_active(false);
+        let err = refused.expect_err("one-shot client refused");
+        assert!(err.to_string().contains("one BLE client at a time"));
+        assert!(opened.is_ok());
+        assert!(require_ble_link_free("COM3").is_ok());
+    }
+
+    #[test]
     fn flashing_is_refused_over_tcp_only() {
         let err = require_usb_for_flashing("tcp:192.168.4.1:18888", "Firmware flashing")
             .expect_err("tcp must be refused");
@@ -483,9 +687,10 @@ mod tests {
 
     #[test]
     fn tcp_port_list_keeps_valid_unique_entries() {
-        let got = parse_tcp_port_list("tcp:a.local:18888, bogus tcp:A.local:18888\ntcp:10.0.0.2:1");
+        let got =
+            parse_wireless_port_list("tcp:a.local:18888, bogus tcp:A.local:18888\ntcp:10.0.0.2:1");
         assert_eq!(got, vec!["tcp:a.local:18888", "tcp:10.0.0.2:1"]);
-        assert!(parse_tcp_port_list("").is_empty());
+        assert!(parse_wireless_port_list("").is_empty());
     }
 
     #[test]
