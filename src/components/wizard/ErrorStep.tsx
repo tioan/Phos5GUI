@@ -31,11 +31,17 @@ function getRetryLabel(action: RecoveryAction | null | undefined, source?: strin
   }
 }
 
+// USB hints; the driver and antivirus steps only exist on Windows
+// (`__WINDOWS__` is set at build time, see vite.config.ts).
 const DETECT_HINTS = [
   'Try a different USB cable (some cables are charge-only)',
-  'Check Device Manager for a COM port (Ports section)',
-  'PM3 Easy may need CH340 driver — download from wch-ic.com',
-  'Antivirus may block proxmark3.exe — add it to exceptions',
+  ...(__WINDOWS__
+    ? [
+        'Check Device Manager for a COM port (Ports section)',
+        'PM3 Easy may need CH340 driver — download from wch-ic.com',
+        'Antivirus may block proxmark3.exe — add it to exceptions',
+      ]
+    : []),
 ];
 
 export function ErrorStep({ message, recoverable, recoveryAction, errorSource, onRetry, onRetryWrite, onBack, onReset }: ErrorStepProps) {

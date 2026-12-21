@@ -1,9 +1,9 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
-use serialport::SerialPort;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::sleep;
 
@@ -185,7 +185,7 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Read and validate a response NG frame from `port`.
-pub fn read_ng_response(port: &mut dyn SerialPort) -> Result<NgResponse, AppError> {
+pub fn read_ng_response<R: Read + ?Sized>(port: &mut R) -> Result<NgResponse, AppError> {
     // Preamble.
     let mut pre = [0u8; RESPONSE_PREAMBLE_LEN];
     port.read_exact(&mut pre).map_err(|e| {
@@ -512,5 +512,46 @@ mod tests {
         let b = port_serial_lock("COM2");
         assert!(Arc::ptr_eq(&a1, &a2));
         assert!(!Arc::ptr_eq(&a1, &b));
+    }
+
+    /// Build a device-side response frame for tests.
+    fn response_frame(cmd: u16, status: i8, data: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&RESPONSE_MAGIC.to_le_bytes());
+        frame.extend_from_slice(&((data.len() as u16 & 0x7FFF) | NG_FLAG).to_le_bytes());
+        frame.push(status as u8);
+        frame.push(0);
+        frame.extend_from_slice(&cmd.to_le_bytes());
+        frame.extend_from_slice(data);
+        let crc = crc16(&frame);
+        // Same byte order as the firmware's responses: high byte first.
+        frame.extend_from_slice(&crc.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn read_ng_response_parses_a_frame_from_any_reader() {
+        let wire = response_frame(CMD_CEP_STATUS, 0, &[1, 2, 3]);
+        let resp = read_ng_response(&mut std::io::Cursor::new(wire)).expect("valid frame");
+        assert_eq!(resp.cmd, CMD_CEP_STATUS);
+        assert_eq!(resp.status, 0);
+        assert_eq!(resp.data, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn read_ng_response_rejects_bad_magic_bad_crc_and_truncation() {
+        let mut bad_magic = response_frame(CMD_CEP_STATUS, 0, &[1]);
+        bad_magic[0] ^= 0xFF;
+        assert!(read_ng_response(&mut std::io::Cursor::new(bad_magic)).is_err());
+
+        let mut bad_crc = response_frame(CMD_CEP_STATUS, 0, &[1]);
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0x55;
+        let err = read_ng_response(&mut std::io::Cursor::new(bad_crc)).err();
+        assert!(err.expect("crc error").to_string().contains("CRC mismatch"));
+
+        let mut cut = response_frame(CMD_CEP_STATUS, 0, &[1, 2, 3, 4]);
+        cut.truncate(RESPONSE_PREAMBLE_LEN + 2);
+        assert!(read_ng_response(&mut std::io::Cursor::new(cut)).is_err());
     }
 }

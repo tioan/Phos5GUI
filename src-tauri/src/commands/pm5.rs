@@ -131,6 +131,8 @@ pub async fn flash_pm5_complete(
     port: String,
     variant: String,
 ) -> Result<String, String> {
+    // The firmware changes: the kept capabilities probe is stale from here on.
+    let _probe_cache = crate::pm3::connection::ProbeCacheGuard::new(&port);
     flasher::pm5_provision(&app, &port, &variant)
         .await
         .map_err(|e| e.to_string())

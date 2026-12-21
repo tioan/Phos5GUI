@@ -35,6 +35,8 @@ pub async fn detect_device(
 
     match connection::detect_device(&app).await {
         Ok((port, model, firmware)) => {
+            // A new connection: ask the device for its capabilities again.
+            connection::invalidate_probe_cache(&port);
             // Record the device identity once per connection. This is the single
             // most valuable line in the whole log: "which build, which device,
             // which firmware" is otherwise unanswerable from a bug report, and

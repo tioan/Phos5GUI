@@ -25,15 +25,16 @@ pub async fn scan_card(
     app: AppHandle,
     machine: State<'_, Mutex<WizardMachine>>,
     hf_state: State<'_, HfOperationState>,
+    session: State<'_, crate::pm3::connection::ManagedPm5Session>,
     quick_scan: Option<bool>,
 ) -> Result<WizardState, AppError> {
     // Get the port from current state, then transition to ScanningCard
-    let port = {
+    let (port, model) = {
         let mut m = machine
             .lock()
             .map_err(|e| AppError::CommandFailed(format!("State lock poisoned: {}", e)))?;
-        let port = match &m.current {
-            WizardState::DeviceConnected { port, .. } => port.clone(),
+        let (port, model) = match &m.current {
+            WizardState::DeviceConnected { port, model, .. } => (port.clone(), model.clone()),
             _ => {
                 return Err(AppError::InvalidTransition(
                     "Must be in DeviceConnected to scan".to_string(),
@@ -41,7 +42,7 @@ pub async fn scan_card(
             }
         };
         m.transition(WizardAction::StartScan)?;
-        port
+        (port, model)
     };
 
     // Bootstrap dumps directory
@@ -52,6 +53,9 @@ pub async fn scan_card(
     let aborted = || hf_state.abort.load(Ordering::SeqCst);
 
     let mut found: Option<(CardType, crate::cards::types::CardData)> = None;
+    // Output of the step 1 `hf 14a info` when it found the card, reused by the
+    // HF enrichment instead of running the same command again.
+    let mut hf14a_info: Option<String> = None;
 
     let is_quick = quick_scan.unwrap_or(false);
 
@@ -66,6 +70,7 @@ pub async fn scan_card(
                 }
                 if let Some(r) = output_parser::parse_hf14a_info_output(&out) {
                     found = Some(r);
+                    hf14a_info = Some(out);
                 }
             }
             Err(_) => {}
@@ -231,7 +236,14 @@ pub async fn scan_card(
             }
             // HF enrichment
             if card_type.frequency() == Frequency::HF {
-                enrich_hf_data(&app, &port, &card_type, &mut card_data).await;
+                enrich_hf_data(
+                    &app,
+                    &port,
+                    &card_type,
+                    &mut card_data,
+                    hf14a_info.as_deref(),
+                )
+                .await;
                 // MIFARE Classic subtype -> card_type resolution
                 if card_type == CardType::MifareClassic1K || card_type == CardType::MifareClassic4K {
                     if let Some(sub) = card_data.subtype.clone() {
@@ -340,6 +352,10 @@ pub async fn scan_card(
                     Some("Blank EM4305 chip — no credential payload to emulate or read.".to_string())
                 };
             }
+            // The scan is over: blink the PM5 LED unless an interactive
+            // session's client still has the port open. Fire and forget, it
+            // cannot change the result.
+            crate::probe::card_blink::on_card_found(&model, &port, session.is_active_on(&port));
             finish_scan(&machine, card_type, card_data)
         }
         None => {
@@ -423,12 +439,61 @@ async fn enrich_t55xx_data(
     }
 }
 
+/// Which client commands the MIFARE Classic enrichment still needs.
+#[derive(Debug, PartialEq, Eq)]
+struct ClassicEnrichPlan {
+    /// `hf 14a info` is run again. Not when the scan already has its output.
+    run_14a_info: bool,
+    /// The PRNG quality is read from the `hf 14a info` output.
+    read_prng: bool,
+    /// `hf mf info` is run for the magic card generation.
+    run_mf_info: bool,
+}
+
+impl ClassicEnrichPlan {
+    /// The commands, in the order they run (what the tests compare).
+    #[cfg(test)]
+    fn commands(&self) -> Vec<&'static str> {
+        let mut commands = Vec::new();
+        if self.run_14a_info {
+            commands.push(command_builder::build_hf_14a_info());
+        }
+        if self.run_mf_info {
+            commands.push(command_builder::build_hf_mf_info());
+        }
+        commands
+    }
+}
+
+fn classic_enrich_plan(
+    decoded: &std::collections::HashMap<String, String>,
+    have_14a_info: bool,
+) -> ClassicEnrichPlan {
+    let read_prng = !decoded.contains_key("prng");
+    ClassicEnrichPlan {
+        run_14a_info: read_prng && !have_14a_info,
+        read_prng,
+        run_mf_info: !decoded.contains_key("magic"),
+    }
+}
+
+/// PRNG quality ("WEAK", "HARD" or "STATIC") from `hf 14a info` output.
+fn prng_from_14a_info(output: &str) -> Option<String> {
+    let clean = output_parser::strip_ansi(output);
+    regex::Regex::new(r"(?i)Prng\s+detection[\s.:]+(WEAK|HARD|STATIC)")
+        .ok()
+        .and_then(|re| re.captures(&clean))
+        .map(|caps| caps[1].to_uppercase())
+}
+
 /// Enrich HF card data with protocol-specific info commands.
+/// `hf14a_info` is the output of the scan's own `hf 14a info`, if it has one.
 async fn enrich_hf_data(
     app: &AppHandle,
     port: &str,
     card_type: &CardType,
     card_data: &mut crate::cards::types::CardData,
+    hf14a_info: Option<&str>,
 ) {
     match card_type {
         CardType::MifareClassic1K | CardType::MifareClassic4K => {
@@ -448,23 +513,20 @@ async fn enrich_hf_data(
                     card_data.subtype = Some("Plus 2K".to_string());
                 }
             }
-            if !card_data.decoded.contains_key("prng") {
-                if let Ok(info_output) =
-                    connection::run_command(app, port, command_builder::build_hf_14a_info()).await
-                {
-                    let clean = output_parser::strip_ansi(&info_output);
-                    if let Some(caps) =
-                        regex::Regex::new(r"(?i)Prng\s+detection[\s.:]+(WEAK|HARD|STATIC)")
-                            .ok()
-                            .and_then(|re| re.captures(&clean))
-                    {
-                        card_data
-                            .decoded
-                            .insert("prng".to_string(), caps[1].to_uppercase());
-                    }
+            let plan = classic_enrich_plan(&card_data.decoded, hf14a_info.is_some());
+            if plan.read_prng {
+                let info_output = if plan.run_14a_info {
+                    connection::run_command(app, port, command_builder::build_hf_14a_info())
+                        .await
+                        .ok()
+                } else {
+                    hf14a_info.map(str::to_string)
+                };
+                if let Some(prng) = info_output.as_deref().and_then(prng_from_14a_info) {
+                    card_data.decoded.insert("prng".to_string(), prng);
                 }
             }
-            if !card_data.decoded.contains_key("magic") {
+            if plan.run_mf_info {
                 if let Ok(mf_output) =
                     connection::run_command(app, port, command_builder::build_hf_mf_info()).await
                 {
@@ -735,4 +797,81 @@ pub async fn scan_for_type(
     }
     let _ = dumps_dir;
     Ok(card_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classic_enrich_plan, prng_from_14a_info, ClassicEnrichPlan};
+    use crate::pm3::{command_builder, output_parser};
+    use std::collections::HashMap;
+
+    /// Typical `hf 14a info` output of a MIFARE Classic 1K card.
+    const CLASSIC_14A_INFO: &str = "\
+[+]  UID: 3A 7F 21 9C\n\
+[+] ATQA: 00 04\n\
+[+]  SAK: 08 [2]\n\
+[+] Possible types:\n\
+[+]    MIFARE Classic 1K\n\
+[=] proprietary non iso14443-4 card found, RATS not supported\n\
+[+] Prng detection....... weak\n";
+
+    /// The `hf` commands of a full scan of this card, in order: the scan's
+    /// step 1 (the card is found by `hf 14a info`), then the enrichment.
+    fn scan_commands(
+        card_data_decoded: &HashMap<String, String>,
+        step1_output: &str,
+    ) -> Vec<&'static str> {
+        let (_, data) =
+            output_parser::parse_hf14a_info_output(step1_output).expect("step 1 finds the card");
+        let mut decoded = data.decoded;
+        decoded.extend(card_data_decoded.clone());
+        let mut commands = vec![command_builder::build_hf_14a_info()];
+        commands.extend(classic_enrich_plan(&decoded, true).commands());
+        commands
+    }
+
+    #[test]
+    fn a_classic_scan_runs_hf_14a_info_once() {
+        let commands = scan_commands(&HashMap::new(), CLASSIC_14A_INFO);
+        assert_eq!(commands, vec!["hf 14a info", "hf mf info"]);
+    }
+
+    #[test]
+    fn the_enrichment_reuses_the_scan_output_for_the_prng() {
+        let plan = classic_enrich_plan(&HashMap::new(), true);
+        assert_eq!(
+            plan,
+            ClassicEnrichPlan {
+                run_14a_info: false,
+                read_prng: true,
+                run_mf_info: true
+            }
+        );
+        assert_eq!(
+            prng_from_14a_info(CLASSIC_14A_INFO).as_deref(),
+            Some("WEAK")
+        );
+    }
+
+    #[test]
+    fn without_the_scan_output_the_enrichment_runs_hf_14a_info_itself() {
+        // Quick scan: the card came from `hf search`, step 1 never ran.
+        let plan = classic_enrich_plan(&HashMap::new(), false);
+        assert_eq!(plan.commands(), vec!["hf 14a info", "hf mf info"]);
+    }
+
+    #[test]
+    fn known_values_are_not_read_again() {
+        let mut decoded = HashMap::new();
+        decoded.insert("prng".to_string(), "HARD".to_string());
+        decoded.insert("magic".to_string(), "Gen 1a".to_string());
+        let plan = classic_enrich_plan(&decoded, false);
+        assert!(!plan.read_prng);
+        assert!(plan.commands().is_empty());
+    }
+
+    #[test]
+    fn no_prng_line_gives_no_value() {
+        assert_eq!(prng_from_14a_info("[+]  UID: 3A 7F 21 9C\n"), None);
+    }
 }

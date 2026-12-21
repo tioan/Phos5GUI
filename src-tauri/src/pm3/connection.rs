@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::Serialize;
@@ -1163,13 +1164,31 @@ pub async fn send_interactive_command(
 /// `send` serialises commands through the inner async mutex.
 pub struct ManagedPm5Session {
     session: tokio::sync::Mutex<Option<Pm5Session>>,
+    /// The port the session's client has open. The port lock is only held
+    /// while spawning, so while a session runs the lock is free although the
+    /// client owns the port; direct NG writers (the card blink) check this
+    /// instead.
+    active_port: Mutex<Option<String>>,
 }
 
 impl ManagedPm5Session {
     pub fn new() -> Self {
         Self {
             session: tokio::sync::Mutex::new(None),
+            active_port: Mutex::new(None),
         }
+    }
+
+    /// Whether a session's client has `port` open.
+    pub fn is_active_on(&self, port: &str) -> bool {
+        let active = self.active_port.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .as_deref()
+            .is_some_and(|active| same_port(active, port))
+    }
+
+    fn set_active_port(&self, port: Option<&str>) {
+        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) = port.map(str::to_string);
     }
 
     /// Start (or replace) the interactive session for `port`.
@@ -1181,6 +1200,7 @@ impl ManagedPm5Session {
             old.stop().await;
         }
         *guard = Some(session);
+        self.set_active_port(Some(port));
         Ok(())
     }
 
@@ -1198,6 +1218,7 @@ impl ManagedPm5Session {
         if let Some(session) = self.session.lock().await.take() {
             session.stop().await;
         }
+        self.set_active_port(None);
     }
 }
 
@@ -1530,12 +1551,15 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String), 
         "[=] Try a different USB cable (some are charge-only)",
         false,
     );
-    emit_output(app, "[=] Check Device Manager for a COM port", false);
-    emit_output(
-        app,
-        "[=] PM3 Easy: may need CH340 driver (wch-ic.com)",
-        false,
-    );
+    // Device Manager and the CH340 driver only exist on Windows.
+    if cfg!(windows) {
+        emit_output(app, "[=] Check Device Manager for a COM port", false);
+        emit_output(
+            app,
+            "[=] PM3 Easy: may need CH340 driver (wch-ic.com)",
+            false,
+        );
+    }
     Err(AppError::DeviceNotFound)
 }
 
@@ -1615,17 +1639,102 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
     }))
 }
 
+/// How long a capabilities probe stays valid for one connection.
+///
+/// On connect the wizard (`check_firmware_version`) and the version mediation
+/// (`evaluate_version_match`) both ask for the capabilities. Without a cache the
+/// device answered the same CMD_PING and CMD_CAPABILITIES twice, and each
+/// answer costs a port open (and on a slow link a client spawn for Layer 2).
+/// A new detection or a flash clears the entry earlier (`ProbeCacheGuard`).
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+type ProbeSlot = Arc<tokio::sync::Mutex<Option<(Instant, ProbeResult)>>>;
+
+/// One slot per port string as the caller wrote it.
+static PROBE_SLOTS: LazyLock<Mutex<HashMap<String, ProbeSlot>>> = LazyLock::new(Default::default);
+
+fn probe_slot(port: &str) -> ProbeSlot {
+    PROBE_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(port.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Forget the cached probe of `port`. A probe that is running at that moment
+/// finishes into the old slot, which nobody asks any more.
+pub fn invalidate_probe_cache(port: &str) {
+    PROBE_SLOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(port);
+}
+
+/// Clears the cached probe of a port when it is created and again when it is
+/// dropped, so a flash never leaves the answer of the old firmware behind.
+pub struct ProbeCacheGuard(String);
+
+impl ProbeCacheGuard {
+    pub fn new(port: &str) -> Self {
+        invalidate_probe_cache(port);
+        Self(port.to_string())
+    }
+}
+
+impl Drop for ProbeCacheGuard {
+    fn drop(&mut self) {
+        invalidate_probe_cache(&self.0);
+    }
+}
+
+/// Run `run` unless a probe of `port` younger than `ttl` exists. Callers that
+/// arrive while a probe runs wait for it and take its answer, so the device is
+/// asked once. Errors are not kept: the next caller probes again.
+async fn probe_once_per_connection<F, Fut>(
+    port: &str,
+    ttl: Duration,
+    run: F,
+) -> Result<ProbeResult, AppError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ProbeResult, AppError>>,
+{
+    let slot = probe_slot(port);
+    let mut cached = slot.lock().await;
+    if let Some((at, result)) = cached.as_ref() {
+        if at.elapsed() < ttl {
+            return Ok(result.clone());
+        }
+    }
+    let result = run().await?;
+    *cached = Some((Instant::now(), result.clone()));
+    Ok(result)
+}
+
 /// Probe device capabilities using Layer 1 (direct serial) with Layer 2 (stderr scraping) fallback.
 ///
 /// This is the primary capability detection function that should be called before
 /// spawning any `proxmark3.exe` process. It returns detailed capability information
 /// including the device's CAPABILITIES_VERSION, which enables version mediation.
+/// The answer is kept for one connection (`PROBE_CACHE_TTL`), see there.
 ///
 /// Layer 1: Direct serial probe via NG frames (CMD_PING + CMD_CAPABILITIES)
 /// Layer 2: Fallback to stderr scraping from failed `proxmark3.exe` connection attempt
 ///
 /// Returns a ProbeResult with the detection method used.
 pub async fn probe_device_with_fallback(
+    app: &AppHandle,
+    port: &str,
+    baudrate: u32,
+) -> Result<ProbeResult, AppError> {
+    probe_once_per_connection(port, PROBE_CACHE_TTL, || {
+        probe_device_uncached(app, port, baudrate)
+    })
+    .await
+}
+
+async fn probe_device_uncached(
     app: &AppHandle,
     port: &str,
     baudrate: u32,
@@ -1762,7 +1871,82 @@ fn build_port_candidates() -> Vec<String> {
     // Sort by score descending (highest score first)
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-    scored.into_iter().map(|(_, port)| port).collect()
+    // `--port` on the command line goes first of all.
+    prefer_cli_ports(
+        &cli_ports(),
+        scored.into_iter().map(|(_, port)| port).collect(),
+    )
+}
+
+/// Command line flag that names a port to try first: `--port COM5` or
+/// `--port=/dev/ttyACM0`, repeatable.
+const PORT_FLAG: &str = "--port";
+
+/// Whether `a` and `b` name the same port.
+fn same_port(a: &str, b: &str) -> bool {
+    a == b
+}
+
+/// The `--port` values in `args` (the program name first, as in
+/// `std::env::args`), split into the valid ones, in order and each port once,
+/// and the invalid ones, which the caller reports. A value is valid if the
+/// rest of the app takes it (`PORT_RE`).
+fn parse_port_args<I, S>(args: I) -> (Vec<String>, Vec<String>)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut valid: Vec<String> = Vec::new();
+    let mut invalid = Vec::new();
+    let mut args = args.into_iter().skip(1);
+    while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
+        let value = if arg == PORT_FLAG {
+            args.next()
+                .map(|v| v.as_ref().to_string())
+                .unwrap_or_default()
+        } else if let Some(v) = arg.strip_prefix("--port=") {
+            v.to_string()
+        } else {
+            continue;
+        };
+        if !PORT_RE.is_match(&value) {
+            invalid.push(value);
+        } else if !valid.iter().any(|p| same_port(p, &value)) {
+            valid.push(value);
+        }
+    }
+    (valid, invalid)
+}
+
+/// The valid `--port` values of this process, read once. Invalid values are
+/// reported on stderr once and otherwise ignored.
+fn cli_ports() -> Vec<String> {
+    static CLI_PORTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let (valid, invalid) = parse_port_args(std::env::args());
+        for value in invalid {
+            eprintln!("phosphor: ignoring invalid --port value {value:?}");
+        }
+        valid
+    });
+    CLI_PORTS.clone()
+}
+
+/// `cli` first, then the other candidates without the ports already named.
+fn prefer_cli_ports(cli: &[String], candidates: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = cli.to_vec();
+    for port in candidates {
+        if !out.iter().any(|p| same_port(p, &port)) {
+            out.push(port);
+        }
+    }
+    out
+}
+
+/// Whether `port` is a USB serial port (COM*, /dev/ttyACM*, /dev/ttyUSB*,
+/// /dev/tty.usbmodem*, /dev/cu.usbmodem*), the ports the card blink writes to.
+pub(crate) fn is_usb_serial_port(port: &str) -> bool {
+    PORT_RE.is_match(port)
 }
 
 /// Score a port based on heuristics: prefer ACM over USB on Linux,
@@ -2148,6 +2332,57 @@ mod tests {
         is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
         terminal_lines, validate_interactive_command,
     };
+    use super::{parse_port_args, prefer_cli_ports, ManagedPm5Session};
+
+    #[test]
+    fn port_flag_accepts_both_spellings_in_order_and_repeated() {
+        let (valid, invalid) = parse_port_args([
+            "phosphor",
+            "--port",
+            "COM5",
+            "--port=/dev/cu.usbmodem1101",
+            "--other",
+            "--port",
+            "/dev/ttyACM0",
+        ]);
+        assert_eq!(valid, ["COM5", "/dev/cu.usbmodem1101", "/dev/ttyACM0"]);
+        assert!(invalid.is_empty());
+    }
+
+    #[test]
+    fn port_flag_reports_invalid_values_and_ignores_them() {
+        let (valid, invalid) =
+            parse_port_args(["phosphor", "--port", "/etc/passwd", "--port=COM0", "--port"]);
+        assert!(valid.is_empty());
+        assert_eq!(invalid, ["/etc/passwd", "COM0", ""]);
+    }
+
+    #[test]
+    fn port_flag_skips_program_name_and_keeps_one_per_port() {
+        let (valid, invalid) = parse_port_args(["--port", "/dev/ttyACM0"]);
+        assert!(valid.is_empty() && invalid.is_empty());
+        let (valid, _) = parse_port_args(["phosphor", "--port", "COM3", "--port", "COM3"]);
+        assert_eq!(valid, ["COM3"]);
+    }
+
+    #[test]
+    fn cli_ports_come_before_everything_and_are_not_repeated() {
+        let cli = vec!["COM7".to_string()];
+        let rest = vec!["COM3".to_string(), "COM7".to_string()];
+        assert_eq!(prefer_cli_ports(&cli, rest.clone()), ["COM7", "COM3"]);
+        assert_eq!(prefer_cli_ports(&[], rest.clone()), rest);
+    }
+
+    #[test]
+    fn session_reports_the_port_its_client_has_open() {
+        let session = ManagedPm5Session::new();
+        assert!(!session.is_active_on("/dev/ttyACM0"));
+        session.set_active_port(Some("/dev/ttyACM0"));
+        assert!(session.is_active_on("/dev/ttyACM0"));
+        assert!(!session.is_active_on("/dev/ttyACM1"));
+        session.set_active_port(None);
+        assert!(!session.is_active_on("/dev/ttyACM0"));
+    }
 
     #[test]
     fn terminal_lines_trims_and_drops_empty_lines() {
@@ -2642,4 +2877,120 @@ pub fn get_dumps_dir() -> std::path::PathBuf {
     }
     let _ = created;
     std::fs::canonicalize(&dumps_dir).unwrap_or(dumps_dir)
+}
+
+#[cfg(test)]
+mod probe_cache_tests {
+    use super::{
+        invalidate_probe_cache, probe_once_per_connection, ProbeCacheGuard, PROBE_CACHE_TTL,
+    };
+    use crate::error::AppError;
+    use crate::probe::ng_protocol::{ProbeMethod, ProbeResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn probe_result() -> ProbeResult {
+        ProbeResult {
+            capabilities_version: 13,
+            capabilities: None,
+            max_cmd_data_size: 512,
+            is_pm5: true,
+            method: ProbeMethod::DirectSerial,
+        }
+    }
+
+    /// Counts how often the device is really asked.
+    async fn counted(
+        port: &str,
+        ttl: Duration,
+        runs: &AtomicUsize,
+    ) -> Result<ProbeResult, AppError> {
+        probe_once_per_connection(port, ttl, || async {
+            runs.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Ok(probe_result())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn two_callers_at_once_ask_the_device_once() {
+        let port = "probe-cache-test-concurrent";
+        let runs = AtomicUsize::new(0);
+        let (a, b) = tokio::join!(
+            counted(port, PROBE_CACHE_TTL, &runs),
+            counted(port, PROBE_CACHE_TTL, &runs)
+        );
+        assert_eq!(a.unwrap().capabilities_version, 13);
+        assert_eq!(b.unwrap().capabilities_version, 13);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        invalidate_probe_cache(port);
+    }
+
+    #[tokio::test]
+    async fn a_later_caller_takes_the_kept_answer() {
+        let port = "probe-cache-test-later";
+        let runs = AtomicUsize::new(0);
+        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
+        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        invalidate_probe_cache(port);
+    }
+
+    #[tokio::test]
+    async fn an_expired_answer_is_asked_for_again() {
+        let port = "probe-cache-test-expired";
+        let runs = AtomicUsize::new(0);
+        counted(port, Duration::ZERO, &runs).await.unwrap();
+        counted(port, Duration::ZERO, &runs).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        invalidate_probe_cache(port);
+    }
+
+    #[tokio::test]
+    async fn invalidating_and_the_guard_force_a_new_probe() {
+        let port = "probe-cache-test-invalidate";
+        let runs = AtomicUsize::new(0);
+        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
+        invalidate_probe_cache(port);
+        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        {
+            let _guard = ProbeCacheGuard::new(port);
+            counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
+        }
+        // The guard cleared the answer taken inside it when it was dropped.
+        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 4);
+        invalidate_probe_cache(port);
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_is_not_kept() {
+        let port = "probe-cache-test-error";
+        let runs = AtomicUsize::new(0);
+        let failed = probe_once_per_connection(port, PROBE_CACHE_TTL, || async {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Err(AppError::CommandFailed("no answer".into()))
+        })
+        .await;
+        assert!(failed.is_err());
+        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        invalidate_probe_cache(port);
+    }
+
+    #[tokio::test]
+    async fn ports_do_not_share_an_answer() {
+        let runs = AtomicUsize::new(0);
+        counted("probe-cache-test-port-a", PROBE_CACHE_TTL, &runs)
+            .await
+            .unwrap();
+        counted("probe-cache-test-port-b", PROBE_CACHE_TTL, &runs)
+            .await
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        invalidate_probe_cache("probe-cache-test-port-a");
+        invalidate_probe_cache("probe-cache-test-port-b");
+    }
 }

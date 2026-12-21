@@ -9,6 +9,14 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(async () => ({
   plugins: [react(), tailwindcss()],
 
+  // Build-time platform flags. The Tauri CLI sets TAURI_ENV_PLATFORM for the
+  // frontend build ("windows", "darwin", "linux", ...); code behind a false
+  // flag is dropped from the bundle.
+  define: {
+    // @ts-expect-error process is a nodejs global
+    __WINDOWS__: JSON.stringify(process.env.TAURI_ENV_PLATFORM === "windows"),
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

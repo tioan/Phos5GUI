@@ -70,6 +70,9 @@ pub struct AntennaTestResult {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Route `log` output to stderr; the level comes from RUST_LOG (errors only
+    // without it). `try_init` leaves an already installed logger alone.
+    let _ = env_logger::try_init();
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_opener::init())

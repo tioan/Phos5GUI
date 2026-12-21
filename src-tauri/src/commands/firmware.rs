@@ -133,6 +133,8 @@ pub async fn flash_pm5_firmware(
     if !PORT_RE.is_match(&port) {
         return Err(format!("Invalid port: {}", port));
     }
+    // The firmware changes: the kept capabilities probe is stale from here on.
+    let _probe_cache = connection::ProbeCacheGuard::new(&port);
 
     let variant = variant.to_lowercase();
     if variant != "standard" && variant != "bwm" {
@@ -355,6 +357,8 @@ pub async fn flash_firmware(
     if !PORT_RE.is_match(&port) {
         return Err(AppError::CommandFailed(format!("Invalid port: {}", port)));
     }
+    // The firmware is about to change: the kept capabilities probe is stale.
+    connection::invalidate_probe_cache(&port);
 
     // Validate hardware variant (prevent path traversal)
     if !VALID_VARIANTS.contains(&hardware_variant.as_str()) {
